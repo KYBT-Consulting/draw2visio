@@ -88,6 +88,10 @@ sudo cp /opt/drawio/resources/app.asar.bak /opt/drawio/resources/app.asar
 
 After patching, launch draw.io Desktop normally (no flags required) and use **File → Export as → VSDX...**.
 
+## VS Code (Draw.io Integration)
+
+Support for exporting to `.vsdx` from the [Draw.io Integration](https://github.com/hediet/vscode-drawio) extension for VS Code is proposed upstream in [hediet/vscode-drawio#572](https://github.com/hediet/vscode-drawio/pull/572). It bundles `dist/vsdx-export-core.js` and adds `.vsdx` to **Export To...**. It needs the extension's offline mode (`hediet.vscode-drawio.offline`, the default).
+
 ## Testing & Building
 
 ```bash
