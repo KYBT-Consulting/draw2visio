@@ -20,7 +20,8 @@ This repository preserves the original source code and fixes the major quality a
 | [`src/mxVsdxCanvas2D.js`](./src/mxVsdxCanvas2D.js) | Canvas implementation extending `mxAbstractCanvas2D`. Intercepts drawing primitives (`rect`, `roundrect`, `ellipse`, `curveTo`, `text`, `image`, `fill`, `stroke`) and translates them into Visio OpenXML geometry and text sections. |
 | [`src/ui-integration.js`](./src/ui-integration.js) | Reference integration hooks from `EditorUi.js` and `Menus.js` showing how draw.io originally triggered the export action. |
 | [`dist/visio-export-plugin.js`](./dist/visio-export-plugin.js) | Drop-in draw.io bundle that restores **File > Export as > VSDX...** in draw.io Desktop and Web with all fixes applied. |
-| [`scripts/build-plugin.js`](./scripts/build-plugin.js) | Builds `dist/visio-export-plugin.js` from `src/VsdxExport.js` and `src/mxVsdxCanvas2D.js`. |
+| [`scripts/build-plugin.js`](./scripts/build-plugin.js) | Builds `dist/visio-export-plugin.js` and `dist/vsdx-export-core.js` from `src/VsdxExport.js` and `src/mxVsdxCanvas2D.js`. |
+| [`dist/vsdx-export-core.js`](./dist/vsdx-export-core.js) | The exporter alone (`window.VsdxExport`, `window.mxVsdxCanvas2D`), without the draw.io menu patches, for hosts that call it themselves, such as the VS Code Draw.io Integration. |
 | [`scripts/patch-desktop-asar.js`](./scripts/patch-desktop-asar.js) | Installs the fixed VSDX exporter directly into draw.io Desktop's `app.asar` (since external `--enable-plugins` support was removed in recent draw.io Desktop releases). |
 | [`test/test-exporter.js`](./test/test-exporter.js) | Automated test suite validating rich HTML text, geometry subpaths, 1D connectors, connection ports, groups, rotated shapes, and multi-page packaging. |
 
@@ -96,3 +97,7 @@ node test/test-exporter.js
 # Rebuild the draw.io bundle (dist/visio-export-plugin.js)
 node scripts/build-plugin.js
 ```
+
+## License
+
+Apache License 2.0, see [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE). The exporter is based on the VSDX exporter of [draw.io](https://github.com/jgraph/drawio), Copyright (c) 2006-2017, JGraph Holdings Ltd, under the same license.
