@@ -27,6 +27,10 @@ This repository preserves the original source code and fixes the major quality a
 
 ---
 
+## Exporter Source
+
+Since December 2026 `src/` is based on the newer version of draw.io's VSDX exporter that the [VS Code Draw.io Integration](https://github.com/hediet/vscode-drawio) bundles ([hediet/vscode-drawio#573](https://github.com/hediet/vscode-drawio/pull/573)), in which the fixes below are rewritten. That version also writes shapes in draw.io's paint order, leaves out hidden layers correctly, keeps shape IDs below 2^32, and writes curved connectors as Visio curves (the connector on a curved edge with bends no longer stops short of its target). On top of it, draw2visio restores four fixes the test suite found missing: strikethrough, superscript and subscript; no empty line after the last paragraph; `NoFill`/`NoLine` on every subpath of a path; and labels that do not wrap being as wide as their text, also past the shape (labels below icons).
+
 ## Bugs Fixed in This Version
 
 1. **Single-Page Export Corruption (`pageNaN.xml.rels`)**:
@@ -94,13 +98,21 @@ Support for exporting to `.vsdx` from the [Draw.io Integration](https://github.c
 
 ## Testing & Building
 
-```bash
-# Run the automated test suite
-node test/test-exporter.js
+The tests export [`test/fixtures/exporter-cases.drawio`](./test/fixtures/exporter-cases.drawio) in the real draw.io editor, running in headless Chrome, and check the parts of the VSDX file. They need Google Chrome or Chromium (on the `PATH`, or set `CHROME`) and the draw.io webapp:
 
-# Rebuild the draw.io bundle (dist/visio-export-plugin.js)
+```bash
+# Rebuild dist/visio-export-plugin.js and dist/vsdx-export-core.js
 node scripts/build-plugin.js
+
+# Fetch the draw.io webapp into .drawio-webapp (the latest, or a tag such as v32.8.2),
+# or set DRAWIO_WEBAPP to the src/main/webapp folder of a jgraph/drawio checkout
+scripts/fetch-drawio-webapp.sh
+
+# Run the test suite
+node test/test-exporter.js
 ```
+
+The release workflow runs them against the draw.io version it builds.
 
 ## License
 

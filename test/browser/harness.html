@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<!--
+	Test page: the real draw.io editor in embed mode (as the VS Code Draw.io
+	Integration runs it), served from the draw.io webapp folder by
+	drawio-browser.js. The test drives it through window.d2vTest.
+-->
+<script>
+	// Messages from draw.io to its host; the host's messages are faked below
+	var d2vEvents = [];
+	var d2vBridge = {
+		postMessage: function(msg)
+		{
+			try
+			{
+				d2vEvents.push(JSON.parse(msg));
+			}
+			catch (e)
+			{
+				// ignore
+			}
+		}
+	};
+	Object.defineProperty(window, 'opener', {value: d2vBridge});
+
+	var urlParams = {
+		embed: '1',
+		proto: 'json',
+		spin: '0',
+		noSaveBtn: '1',
+		noExitBtn: '1',
+		lang: 'en',
+		ui: 'kennedy'
+	};
+	var isLocalStorage = false;
+	var d2vUi = null;
+
+	function mxscript(src, onLoad, id, dataAppKey, noWrite, onError)
+	{
+		var s = document.createElement('script');
+		s.setAttribute('type', 'text/javascript');
+		s.setAttribute('src', src);
+
+		if (id != null)
+		{
+			s.setAttribute('id', id);
+		}
+
+		s.onload = function()
+		{
+			if (onLoad != null)
+			{
+				onLoad();
+			}
+		};
+
+		s.onerror = function(e)
+		{
+			if (onError != null)
+			{
+				onError('Failed to load ' + src, e);
+			}
+		};
+
+		document.getElementsByTagName('head')[0].appendChild(s);
+	}
+</script>
+<link rel="stylesheet" type="text/css" href="styles/grapheditor.css">
+<script src="js/PreConfig.js"></script>
+<script src="js/app.min.js"></script>
+<script src="js/PostConfig.js"></script>
+</head>
+<body class="geEditor">
+<script>
+	(function()
+	{
+		var init = EditorUi.prototype.init;
+
+		EditorUi.prototype.init = function()
+		{
+			d2vUi = this;
+			return init.apply(this, arguments);
+		};
+
+		EditorUi.prototype.embedMessageSource = d2vBridge;
+		App.main();
+
+		function send(msg)
+		{
+			var evt = new Event('message');
+			evt.source = d2vBridge;
+			evt.data = JSON.stringify(msg);
+			window.dispatchEvent(evt);
+		}
+
+		function waitFor(check, what, timeout)
+		{
+			return new Promise(function(resolve, reject)
+			{
+				var start = Date.now();
+
+				(function poll()
+				{
+					var result = check();
+
+					if (result)
+					{
+						resolve(result);
+					}
+					else if (Date.now() - start > (timeout || 30000))
+					{
+						reject(new Error('Timed out waiting for ' + what));
+					}
+					else
+					{
+						setTimeout(poll, 20);
+					}
+				})();
+			});
+		}
+
+		function eventOf(name)
+		{
+			return d2vEvents.find(function(e) { return e.event == name; });
+		}
+
+		function loadScript(src)
+		{
+			return new Promise(function(resolve, reject)
+			{
+				mxscript(src, resolve, null, null, null, function(e) { reject(new Error(e)); });
+			});
+		}
+
+		window.d2vTest = {
+			/**
+			 * Loads the draw.io exporter (src/ through the build) and waits for
+			 * the editor and its extensions (JSZip).
+			 */
+			ready: function(exporterUrl)
+			{
+				return waitFor(function() { return eventOf('init'); }, 'init').then(function()
+				{
+					return loadScript(exporterUrl);
+				}).then(function()
+				{
+					return typeof JSZip !== 'undefined' ? null : loadScript('js/jszip/jszip.min.js');
+				}).then(function()
+				{
+					return mxClient.VERSION;
+				});
+			},
+
+			/**
+			 * Loads the diagram XML and selects the page with the given index.
+			 */
+			load: function(xml, pageIndex)
+			{
+				d2vEvents = [];
+				send({action: 'load', xml: xml, autosave: 0});
+
+				return waitFor(function() { return eventOf('load'); }, 'load').then(function()
+				{
+					if (pageIndex != null && d2vUi.pages != null && d2vUi.currentPage != d2vUi.pages[pageIndex])
+					{
+						d2vUi.selectPage(d2vUi.pages[pageIndex]);
+					}
+
+					return d2vUi.pages != null ? d2vUi.pages.length : 1;
+				});
+			},
+
+			/**
+			 * Exports to VSDX and resolves to the file names and the text of its
+			 * XML parts (binary parts are listed with null).
+			 */
+			exportVsdx: function(currentPageOnly)
+			{
+				return new Promise(function(resolve, reject)
+				{
+					var saveData = d2vUi.saveData;
+
+					d2vUi.saveData = function(filename, format, data, mime, base64)
+					{
+						d2vUi.saveData = saveData;
+						resolve({filename: filename, format: format, mime: mime, base64: base64, data: data});
+					};
+
+					try
+					{
+						if (!new VsdxExport(d2vUi).exportCurrentDiagrams(currentPageOnly))
+						{
+							d2vUi.saveData = saveData;
+							reject(new Error('exportCurrentDiagrams returned false'));
+						}
+					}
+					catch (e)
+					{
+						d2vUi.saveData = saveData;
+						reject(e);
+					}
+				}).then(function(saved)
+				{
+					return JSZip.loadAsync(saved.data, {base64: true}).then(function(zip)
+					{
+						var names = Object.keys(zip.files).filter(function(n) { return !zip.files[n].dir; });
+
+						return Promise.all(names.map(function(n)
+						{
+							return /\.(xml|rels)$/.test(n) ? zip.file(n).async('string') : null;
+						})).then(function(texts)
+						{
+							var files = {};
+							names.forEach(function(n, i) { files[n] = texts[i]; });
+							saved.files = files;
+							delete saved.data;
+
+							return saved;
+						});
+					});
+				});
+			}
+		};
+	})();
+</script>
+</body>
+</html>

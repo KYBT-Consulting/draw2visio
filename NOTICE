@@ -5,3 +5,7 @@ This product includes the VSDX exporter of draw.io (src/VsdxExport.js,
 src/mxVsdxCanvas2D.js), Copyright (c) 2006-2017, JGraph Holdings Ltd,
 licensed under the Apache License, Version 2.0, with modifications by
 KYBT Consulting.
+
+src/ is based on the newer version of that exporter bundled by
+https://github.com/hediet/vscode-drawio (pull request #573), under the same
+license.

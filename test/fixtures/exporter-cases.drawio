@@ -1,0 +1,79 @@
+<mxfile>
+  <diagram id="page-overview" name="Overview">
+    <mxGraphModel dx="1000" dy="800" grid="1" gridSize="10" pageWidth="850" pageHeight="1100">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="2" value="Hidden Layer" parent="0" visible="0"/>
+        <mxCell id="20" value="" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#eeeeee;strokeColor=none;" vertex="1" parent="1">
+          <mxGeometry x="560" y="40" width="200" height="120" as="geometry"/>
+        </mxCell>
+        <mxCell id="3" value="Front" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffe6cc;" vertex="1" parent="1">
+          <mxGeometry x="600" y="70" width="120" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="v1" value="Rotated Dir" style="rounded=1;whiteSpace=wrap;html=1;fillColor=default;strokeColor=#336699;labelBackgroundColor=#ffff00;direction=north;" vertex="1" parent="1">
+          <mxGeometry x="100" y="100" width="120" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="grp1" value="" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;dashed=1;dashPattern=8 8;container=1;collapsible=0;" vertex="1" parent="1">
+          <mxGeometry x="300" y="100" width="200" height="150" as="geometry"/>
+        </mxCell>
+        <mxCell id="gc1" value="" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="grp1">
+          <mxGeometry x="20" y="30" width="60" height="40" as="geometry"/>
+        </mxCell>
+        <mxCell id="gc2" value="" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="grp1">
+          <mxGeometry x="120" y="80" width="60" height="40" as="geometry"/>
+        </mxCell>
+        <mxCell id="ge1" value="" style="html=1;endArrow=classic;endFill=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" edge="1" parent="grp1" source="gc1" target="gc2">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="100" y="50"/>
+              <mxPoint x="100" y="100"/>
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e1" value="Edge Label" style="html=1;rounded=1;arcSize=20;startArrow=diamondThin;startFill=0;endArrow=blockThin;endFill=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;edgeStyle=orthogonalEdgeStyle;" edge="1" parent="1" source="v1" target="grp1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="t1" value="&lt;div style=&quot;text-align: left&quot;&gt;Hello &lt;b style=&quot;font-weight: 700; color: rgb(255, 0, 0)&quot;&gt;Bold&lt;/b&gt; and &lt;i&gt;&lt;s&gt;Strike&lt;/s&gt;&lt;/i&gt;&lt;/div&gt;&lt;div style=&quot;text-align: right&quot;&gt;Right line&lt;/div&gt;&lt;ul&gt;&lt;li&gt;Bullet item&lt;/li&gt;&lt;/ul&gt;" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;fontFamily=Arial;" vertex="1" parent="1">
+          <mxGeometry x="40" y="300" width="200" height="100" as="geometry"/>
+        </mxCell>
+        <mxCell id="icon1" value="&lt;div&gt;&lt;b&gt;Application Gateway v2&lt;/b&gt;&lt;/div&gt;&lt;div&gt;WAF_v2 | Autoscaling&lt;/div&gt;" style="rounded=0;html=1;labelPosition=center;verticalLabelPosition=bottom;align=center;verticalAlign=top;fillColor=#3377ff;" vertex="1" parent="1">
+          <mxGeometry x="320" y="320" width="30" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="t2" value="H&lt;sub&gt;2&lt;/sub&gt;O x&lt;sup&gt;2&lt;/sup&gt; &lt;u&gt;under&lt;/u&gt;" style="text;html=1;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="420" width="160" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1" value="Process" style="shape=process;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="480" y="300" width="120" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="c1" value="A" style="ellipse;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="40" y="480" width="80" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="c2" value="B" style="ellipse;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="300" y="560" width="80" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="ce1" value="" style="curved=1;html=1;endArrow=open;dashed=1;" edge="1" parent="1" source="c1" target="c2">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="80" y="640"/>
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="h1" value="Should not be exported" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ff0000;" vertex="1" parent="2">
+          <mxGeometry x="10" y="10" width="50" height="50" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="page-second" name="Overview">
+    <mxGraphModel dx="1000" dy="800" grid="1" gridSize="10" pageWidth="850" pageHeight="1100">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="s1" value="Second page" style="rounded=0;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="40" y="40" width="120" height="60" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

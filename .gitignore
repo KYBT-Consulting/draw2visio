@@ -3,3 +3,4 @@ node_modules/
 *.asar.bak
 *.tmp*
 .DS_Store
+.drawio-webapp/

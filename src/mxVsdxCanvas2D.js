@@ -28,14 +28,26 @@ mxUtils.extend(mxVsdxCanvas2D, mxAbstractCanvas2D);
 mxVsdxCanvas2D.prototype.textEnabled = true;
 
 /**
+ * Variable: paintingLabel
+ * 
+ * True while VsdxExport paints the label of the cell, which is painted in page
+ * coordinates, so <text> flips it with the shape. Text that shapes paint
+ * themselves (stencil text, c.text in shapes) is in the unflipped coordinates
+ * of the shape, which the flips of the Visio shape turn like draw.io does.
+ */
+mxVsdxCanvas2D.prototype.paintingLabel = false;
+
+/**
  * Function: init
  *  
- * Initialize the canvas for a new vsdx file.
+ * Initialize the canvas for a new vsdx file. createShapeId returns a new ID
+ * for a Shape that the canvas adds to the current shape (see VsdxExport).
  */
-mxVsdxCanvas2D.prototype.init = function (zip)
+mxVsdxCanvas2D.prototype.init = function (zip, createShapeId)
 {
 	this.filesLoading = 0;
 	this.zip = zip;
+	this.createShapeId = createShapeId;
 };
 
 /**
@@ -51,7 +63,7 @@ mxVsdxCanvas2D.prototype.onFilesLoaded = function ()
 /**
  * Function: createElt
  *  
- * Create a new XML element in the Visio namespace.
+ * Create a new geo section.
  */
 mxVsdxCanvas2D.prototype.createElt = function (name)
 {
@@ -63,12 +75,15 @@ mxVsdxCanvas2D.prototype.createElt = function (name)
 /**
  * Function: createGeoSec
  *  
- * Create a new Geometry section and track it in pendingGeoSecs so that
- * subsequent stroke()/fill()/fillAndStroke() calls apply NoFill/NoLine
- * to all subpaths in the current drawing operation.
+ * Create a new geo section.
  */
 mxVsdxCanvas2D.prototype.createGeoSec = function ()
 {
+	if (this.geoSec != null)
+	{
+		this.shape.appendChild(this.geoSec);
+	}
+	
 	var geoSec = this.createElt("Section");
 	
 	geoSec.setAttribute("N", "Geometry");
@@ -81,9 +96,41 @@ mxVsdxCanvas2D.prototype.createGeoSec = function ()
 	this.lastMoveToX = 0;
 	this.lastMoveToY = 0;
 
-	if (this.pendingGeoSecs != null)
+	if (this.unpaintedGeoSecs != null)
 	{
-		this.pendingGeoSecs.push(geoSec);
+		this.unpaintedGeoSecs.push(geoSec);
+	}
+
+	if (this.pathGeoSecs != null)
+	{
+		this.pathGeoSecs.push(geoSec);
+	}
+};
+
+/**
+ * Function: hideUnpaintedGeoSecs
+ *  
+ * Hides the geometry sections of the current path if it was not filled or
+ * stroked, as the other canvases drop such paths (eg. the bodies of table
+ * rows with swimlaneBody=0). Visio would paint them with the line of the
+ * shape. The sections of a filled or stroked path are kept as they are.
+ */
+mxVsdxCanvas2D.prototype.hideUnpaintedGeoSecs = function ()
+{
+	if (this.unpaintedGeoSecs != null)
+	{
+		for (var i = 0; i < this.unpaintedGeoSecs.length; i++)
+		{
+			var geoSec = this.unpaintedGeoSecs[i];
+
+			if (geoSec.firstChild != null)
+			{
+				geoSec.appendChild(this.createCellElem("NoFill", "1"));
+				geoSec.appendChild(this.createCellElem("NoLine", "1"));
+			}
+		}
+
+		this.unpaintedGeoSecs = [];
 	}
 };
 
@@ -91,19 +138,30 @@ mxVsdxCanvas2D.prototype.createGeoSec = function ()
 /**
  * Function: newShape
  *  
- * Create a new shape.
+ * Create a new shape. frame is the box in which the shape paints, the
+ * geometry of the cell if it is null (see getPaintFrame in VsdxExport).
  */
-mxVsdxCanvas2D.prototype.newShape = function (shape, cellState, xmlDoc, shapeGeo)
+mxVsdxCanvas2D.prototype.newShape = function (shape, cellState, xmlDoc, frame)
 {
 	this.geoIndex = 0;
 	this.shape = shape;
 	this.cellState = cellState;
-	this.xmGeo = shapeGeo || cellState.cell.geometry;
+	this.xmGeo = (frame != null) ? frame : cellState.cell.geometry;
+	this.edgeFrame = false;
+	this.edgePoints = null;
+
+	// The rotation that the shape writes as its Angle (see rotate)
+	this.shapeRotation = (cellState.shape != null && cellState.shape.checkBounds()) ?
+		cellState.shape.getShapeRotation() : 0;
 	this.xmlDoc = xmlDoc;
 	this.geoSec = null;
-	this.pendingGeoSecs = [];
 	this.shapeImg = null;
 	this.shapeType = "Shape";
+	this.unpaintedGeoSecs = [];
+	this.pathGeoSecs = [];
+	this.geoSecPaints = [];
+	this.textSubShapes = [];
+	this.shapeText = false;
 	
 	this.createGeoSec();
 };
@@ -112,39 +170,45 @@ mxVsdxCanvas2D.prototype.newShape = function (shape, cellState, xmlDoc, shapeGeo
 /**
  * Function: newEdge
  *  
- * Create a new edge.
+ * Create a new edge. frame is the box from the begin point (x, y + height)
+ * to the end point (x + width, y) of the edge in the coordinates of its
+ * parent, where the width and the height may be negative or zero (see
+ * createEdge in VsdxExport). points are the points of the path in the same
+ * coordinates, from the begin to the end point (the ends of the frame if
+ * they are null).
  */
-mxVsdxCanvas2D.prototype.newEdge = function (shape, cellState, xmlDoc, edgeGeo)
+mxVsdxCanvas2D.prototype.newEdge = function (shape, cellState, xmlDoc, frame, points)
 {
 	this.shape = shape;
 	this.cellState = cellState;
-	this.xmGeo = edgeGeo || cellState.cellBounds;
+	this.xmGeo = frame;
+	this.edgeFrame = true;
+	this.edgePoints = (points != null) ? points : [new mxPoint(frame.x, frame.y + frame.height),
+		new mxPoint(frame.x + frame.width, frame.y)];
+	this.shapeRotation = 0;
 	this.xmlDoc = xmlDoc;
+	this.unpaintedGeoSecs = null;
+	this.pathGeoSecs = null;
+	this.geoSecPaints = null;
+	this.textSubShapes = null;
 };
 
 /**
  * Function: endShape
  *  
- * End current shape and flush any remaining non-empty geometry sections.
+ * End current shape.
  */
 mxVsdxCanvas2D.prototype.endShape = function ()
 {
-	if (this.pendingGeoSecs != null)
-	{
-		for (var i = 0; i < this.pendingGeoSecs.length; i++)
-		{
-			var sec = this.pendingGeoSecs[i];
-			if (sec.childNodes.length > 0 && sec.parentNode == null)
-			{
-				this.shape.appendChild(sec);
-			}
-		}
-		this.pendingGeoSecs = [];
-	}
+	this.hideUnpaintedGeoSecs();
+	this.applyGeoSecPaints(this.textSubShapes != null && this.textSubShapes.length > 0);
+	this.addTextSubShapes();
 
 	if (this.shapeImg != null)
 	{
-		this.addForeignData(this.shapeImg.type, this.shapeImg.id);
+		// Keeps the elements for images whose type is known after loading
+		// (shapes with the same image share shapeImg, see image)
+		this.shapeImg.nodes.push(this.addForeignData(this.shapeImg.type, this.shapeImg.id));
 	}
 };
 
@@ -157,14 +221,14 @@ mxVsdxCanvas2D.prototype.endShape = function ()
 mxVsdxCanvas2D.prototype.newPage = function ()
 {
 	this.images = [];
-	this.imageMap = {};
+	this.imageCache = Object.create(null);
 	this.pageIndex++;
 };
 
 /**
- * Function: getShapeType
+ * Function: newPage
  *  
- * Return the Visio shape type ("Shape" or "Foreign").
+ * Start a new page.
  */
 mxVsdxCanvas2D.prototype.getShapeType = function ()
 {
@@ -174,7 +238,7 @@ mxVsdxCanvas2D.prototype.getShapeType = function ()
 /**
  * Function: getShapeGeo
  *  
- * Return the current geo section.
+ * return the current geo section.
  */
 mxVsdxCanvas2D.prototype.getShapeGeo = function ()
 {
@@ -184,7 +248,7 @@ mxVsdxCanvas2D.prototype.getShapeGeo = function ()
 /**
  * Function: createCellElemScaled
  * 
- * Creates a cell element and scales the value to inches.
+ * Creates a cell element and scale the value.
  */
 mxVsdxCanvas2D.prototype.createCellElemScaled = function (name, val, formula)
 {
@@ -207,7 +271,7 @@ mxVsdxCanvas2D.prototype.createCellElem = function (name, val, formula)
 	return cell;
 };
 
-mxVsdxCanvas2D.prototype.createRowScaled = function(type, index, x, y, a, b, c, d, xF, yF, aF, bF, cF, dF) 
+mxVsdxCanvas2D.prototype.createRowScaled = function(type, index, x, y, a, b, c , d, xF, yF, aF, bF, cF, dF) 
 {
 	return this.createRowRel(type, index, x / VsdxExport.prototype.CONVERSION_FACTOR, y / VsdxExport.prototype.CONVERSION_FACTOR,
 			a / VsdxExport.prototype.CONVERSION_FACTOR, b / VsdxExport.prototype.CONVERSION_FACTOR,
@@ -215,7 +279,7 @@ mxVsdxCanvas2D.prototype.createRowScaled = function(type, index, x, y, a, b, c, 
 			xF, yF, aF, bF, cF, dF);
 };
 
-mxVsdxCanvas2D.prototype.createRowRel = function(type, index, x, y, a, b, c, d, xF, yF, aF, bF, cF, dF) 
+mxVsdxCanvas2D.prototype.createRowRel = function(type, index, x, y, a, b, c , d, xF, yF, aF, bF, cF, dF) 
 {
 	var row = this.createElt("Row");
 	row.setAttribute("T", type);
@@ -239,66 +303,119 @@ mxVsdxCanvas2D.prototype.createRowRel = function(type, index, x, y, a, b, c, d, 
  */
 mxVsdxCanvas2D.prototype.begin = function()
 {
-	if (this.geoStepIndex > 1) this.createGeoSec();
+	this.hideUnpaintedGeoSecs();
+
+	if (this.pathGeoSecs != null)
+	{
+		this.pathGeoSecs = [];
+	}
+
+	if (this.geoStepIndex > 1)
+	{
+		this.createGeoSec();
+	}
+	else
+	{
+		if (this.unpaintedGeoSecs != null)
+		{
+			this.unpaintedGeoSecs.push(this.geoSec);
+		}
+
+		if (this.pathGeoSecs != null)
+		{
+			this.pathGeoSecs.push(this.geoSec);
+		}
+	}
 };
 
 /**
  * Function: rect
  * 
- * Creates a proportional rectangle path in the current Geometry section.
+ * Private helper function to create SVG elements
  */
 mxVsdxCanvas2D.prototype.rect = function(x, y, w, h)
 {
-	if (this.geoStepIndex > 1) this.createGeoSec();
-	
-	var s = this.state;
-	w = w * s.scale;
-	h = h * s.scale;
-
-	var geo = this.xmGeo;
-	var gw = (geo.width || 1) * s.scale;
-	var gh = (geo.height || 1) * s.scale;
-	x = ((x - geo.x + s.dx) * s.scale);
-	y = ((geo.height - y + geo.y - s.dy) * s.scale);
-	
-	this.geoSec.appendChild(this.createRowRel("RelMoveTo", this.geoStepIndex++, x / gw, y / gh));
-	this.geoSec.appendChild(this.createRowRel("RelLineTo", this.geoStepIndex++, (x + w) / gw, y / gh));
-	this.geoSec.appendChild(this.createRowRel("RelLineTo", this.geoStepIndex++, (x + w) / gw, (y - h) / gh));
-	this.geoSec.appendChild(this.createRowRel("RelLineTo", this.geoStepIndex++, x / gw, (y - h) / gh));
-	this.geoSec.appendChild(this.createRowRel("RelLineTo", this.geoStepIndex++, x / gw, y / gh));
+	// Starts a new path as in mxSvgCanvas2D. The corners are relative to the
+	// size of the shape (RelMoveTo, RelLineTo), so that they follow a resize
+	// in Visio.
+	this.begin();
+	this.moveTo(x, y);
+	this.lineTo(x + w, y);
+	this.lineTo(x + w, y + h);
+	this.lineTo(x, y + h);
+	this.close();
 };
 
 /**
  * Function: roundrect
  * 
- * Creates a rounded rectangle path and sets Rounding on the shape.
+ * Private helper function to create SVG elements
  */
 mxVsdxCanvas2D.prototype.roundrect = function(x, y, w, h, dx, dy)
 {
 	this.rect(x, y, w, h);
-	var r = Math.min(dx || 0, dy != null ? dy : (dx || 0)) * this.state.scale;
-	if (r > 0)
+
+	// Rounding applies to the whole shape in Visio, so the first rounded
+	// rectangle of the shape gives it (this assumes that dx and dy are equal),
+	// in the cells of the shape before its sections and text (the label is
+	// painted first)
+	var next = null;
+
+	for (var child = this.shape.firstChild; child != null; child = child.nextSibling)
 	{
-		this.shape.appendChild(this.createCellElemScaled("Rounding", r));
+		if (child.nodeName != "Cell")
+		{
+			next = (next != null) ? next : child;
+		}
+		else if (child.getAttribute("N") == "Rounding")
+		{
+			return;
+		}
 	}
+
+	this.shape.insertBefore(this.createCellElemScaled("Rounding", dx * this.state.scale), next);
 };
 
 /**
  * Function: ellipse
  * 
- * Creates a proportional Ellipse row in the current Geometry section.
+ * Private helper function to create SVG elements
  */
 mxVsdxCanvas2D.prototype.ellipse = function(x, y, w, h)
 {
-	if (this.geoStepIndex > 1) this.createGeoSec();
+	// Starts a new path as in mxSvgCanvas2D
+	this.begin();
+	
+	if (this.geoStepIndex > 1)	this.createGeoSec();
 	
 	var s = this.state;
+	var geo = this.xmGeo;
+	var gh = geo.height * s.scale;
+	var gw = geo.width * s.scale;
+
+	if (s.localTransform != null)
+	{
+		// Center and the points on the left and top of the ellipse
+		var pts = [this.transformPoint(x + w / 2, y + h / 2),
+			this.transformPoint(x, y + h / 2), this.transformPoint(x + w / 2, y)];
+
+		for (var i = 0; i < pts.length; i++)
+		{
+			pts[i].x = (pts[i].x - geo.x + s.dx) * s.scale;
+			pts[i].y = (geo.height - pts[i].y + geo.y - s.dy) * s.scale;
+		}
+
+		this.geoSec.appendChild(this.createRowScaled("Ellipse", this.geoStepIndex++,
+			pts[0].x, pts[0].y, pts[1].x, pts[1].y, pts[2].x, pts[2].y,
+			"Width*" + (pts[0].x / gw), "Height*" + (pts[0].y / gh),
+			"Width*" + (pts[1].x / gw), "Height*" + (pts[1].y / gh),
+			"Width*" + (pts[2].x / gw), "Height*" + (pts[2].y / gh)));
+
+		return;
+	}
+
 	w = w * s.scale;
 	h = h * s.scale;
-	
-	var geo = this.xmGeo;
-	var gh = (geo.height || 1) * s.scale;
-	var gw = (geo.width || 1) * s.scale;
 	x = (x - geo.x + s.dx) * s.scale;
 	y = gh + (-y + geo.y - s.dy) * s.scale;
 
@@ -309,69 +426,105 @@ mxVsdxCanvas2D.prototype.ellipse = function(x, y, w, h)
 	var cWr = (x + w/2) / gw;
 	var dHr = y / gh;
 	
-	this.geoSec.appendChild(this.createRowScaled("Ellipse", this.geoStepIndex++, x + w/2, y - h/2, x, y - h/2, x + w/2, y,
-		"Width*" + xWr, "Height*" + yHr, "Width*" + aWr, "Height*" + bHr, "Width*" + cWr, "Height*" + dHr));
+	this.geoSec.appendChild(this.createRowScaled("Ellipse", this.geoStepIndex++, x + w/2, y - h/2, x, y - h/2, x + w/2, y
+			, "Width*" + xWr, "Height*" + yHr, "Width*" + aWr, "Height*" + bHr, "Width*" + cWr, "Height*" + dHr));
 };
 
 /**
  * Function: moveTo
  * 
- * Moves the current path to the given point.
+ * Moves the current path the given point.
+ * 
+ * Parameters:
+ * 
+ * x - Number that represents the x-coordinate of the point.
+ * y - Number that represents the y-coordinate of the point.
  */
 mxVsdxCanvas2D.prototype.moveTo = function(x, y)
 {
-	if (this.geoStepIndex > 1) this.createGeoSec();
+	//MoveTo inside a geo usually produce incorrect fill
+	if (this.geoStepIndex > 1)	this.createGeoSec();
 	
 	this.lastMoveToX = x;
 	this.lastMoveToY = y;
 	this.lastX = x;
 	this.lastY = y;	
 
+	var pt = this.transformPoint(x, y);
+	x = pt.x;
+	y = pt.y;
+
 	var geo = this.xmGeo;
 	var s = this.state;
 	x = (x - geo.x + s.dx) * s.scale;
 	y = (geo.height - y + geo.y - s.dy) * s.scale;
-	var h = (geo.height || 1) * s.scale;
-	var w = (geo.width || 1) * s.scale;
+	var h = geo.height * s.scale;
+	var w = geo.width * s.scale;
 
-	this.geoSec.appendChild(this.createRowRel("RelMoveTo", this.geoStepIndex++, x / w, y / h));
+	// A shape without width or height has its points at 0 of that size
+	this.geoSec.appendChild(this.createRowRel("RelMoveTo", this.geoStepIndex++,
+		(w != 0) ? x / w : 0, (h != 0) ? y / h : 0));
 };
 
 /**
  * Function: lineTo
  * 
  * Draws a line to the given coordinates.
+ * 
+ * Parameters:
+ * 
+ * x - Number that represents the x-coordinate of the endpoint.
+ * y - Number that represents the y-coordinate of the endpoint.
  */
 mxVsdxCanvas2D.prototype.lineTo = function(x, y)
 {
 	this.lastX = x;
 	this.lastY = y;	
 
+	var pt = this.transformPoint(x, y);
+	x = pt.x;
+	y = pt.y;
+
 	var geo = this.xmGeo;
 	var s = this.state;
 	x = (x - geo.x + s.dx) * s.scale;
 	y = (geo.height - y + geo.y - s.dy) * s.scale;
-	var h = (geo.height || 1) * s.scale;
-	var w = (geo.width || 1) * s.scale;
+	var h = geo.height * s.scale;
+	var w = geo.width * s.scale;
 
-	this.geoSec.appendChild(this.createRowRel("RelLineTo", this.geoStepIndex++, x / w, y / h));
+	this.geoSec.appendChild(this.createRowRel("RelLineTo", this.geoStepIndex++,
+		(w != 0) ? x / w : 0, (h != 0) ? y / h : 0));
 };
 
 /**
  * Function: quadTo
  * 
  * Adds a quadratic curve to the current path.
+ * 
+ * Parameters:
+ * 
+ * x1 - Number that represents the x-coordinate of the control point.
+ * y1 - Number that represents the y-coordinate of the control point.
+ * x2 - Number that represents the x-coordinate of the endpoint.
+ * y2 - Number that represents the y-coordinate of the endpoint.
  */
 mxVsdxCanvas2D.prototype.quadTo = function(x1, y1, x2, y2)
 {
 	this.lastX = x2;
 	this.lastY = y2;	
 
+	var p1 = this.transformPoint(x1, y1);
+	var p2 = this.transformPoint(x2, y2);
+	x1 = p1.x;
+	y1 = p1.y;
+	x2 = p2.x;
+	y2 = p2.y;
+
 	var s = this.state;
 	var geo = this.xmGeo;
 
-	var h = (geo.height || 1) * s.scale;
-	var w = (geo.width || 1) * s.scale;
+	var h = geo.height * s.scale;
+	var w = geo.width * s.scale;
 
 	x1 = (x1 - geo.x + s.dx) * s.scale;
 	y1 = (geo.height - y1 + geo.y - s.dy) * s.scale;
@@ -391,17 +544,36 @@ mxVsdxCanvas2D.prototype.quadTo = function(x1, y1, x2, y2)
  * Function: curveTo
  * 
  * Adds a bezier curve to the current path.
+ * 
+ * Parameters:
+ * 
+ * x1 - Number that represents the x-coordinate of the first control point.
+ * y1 - Number that represents the y-coordinate of the first control point.
+ * x2 - Number that represents the x-coordinate of the second control point.
+ * y2 - Number that represents the y-coordinate of the second control point.
+ * x3 - Number that represents the x-coordinate of the endpoint.
+ * y3 - Number that represents the y-coordinate of the endpoint.
  */
 mxVsdxCanvas2D.prototype.curveTo = function(x1, y1, x2, y2, x3, y3)
 {
 	this.lastX = x3;
 	this.lastY = y3;	
 
+	var p1 = this.transformPoint(x1, y1);
+	var p2 = this.transformPoint(x2, y2);
+	var p3 = this.transformPoint(x3, y3);
+	x1 = p1.x;
+	y1 = p1.y;
+	x2 = p2.x;
+	y2 = p2.y;
+	x3 = p3.x;
+	y3 = p3.y;
+
 	var s = this.state;
 	var geo = this.xmGeo;
 
-	var h = (geo.height || 1) * s.scale;
-	var w = (geo.width || 1) * s.scale;
+	var h = geo.height * s.scale;
+	var w = geo.width * s.scale;
 
 	x1 = (x1 - geo.x + s.dx) * s.scale;
 	y1 = (geo.height - y1 + geo.y - s.dy) * s.scale;
@@ -429,7 +601,7 @@ mxVsdxCanvas2D.prototype.curveTo = function(x1, y1, x2, y2, x3, y3)
  */
 mxVsdxCanvas2D.prototype.close = function()
 {
-	// Closing with a line if last point != last MoveTo point
+	//Closing with a line if last point != last MoveTo point
 	if (this.lastMoveToX != this.lastX || this.lastMoveToY != this.lastY)
 		this.lineTo(this.lastMoveToX, this.lastMoveToY);
 };
@@ -437,25 +609,88 @@ mxVsdxCanvas2D.prototype.close = function()
 /**
  * Function: addForeignData
  * 
- * Add ForeignData to current shape using image relationship index.
+ * Add ForeignData to current shape using last image in the images array
  */
 mxVsdxCanvas2D.prototype.addForeignData = function(type, index) 
 {
 	var foreignData = this.createElt("ForeignData");
 	foreignData.setAttribute("ForeignType", "Bitmap");
-	
-	type = String(type || "png").toUpperCase();
-	if (type === "JPG") type = "JPEG";
-	
-	if (type != "BMP")
-		foreignData.setAttribute("CompressionType", type);
+	this.setCompressionType(foreignData, type);
 	
 	var rel = this.createElt("Rel");
 	rel.setAttribute("r:id", "rId" + index);
 	
+	
 	foreignData.appendChild(rel);
 	this.shape.appendChild(foreignData);
 	this.shapeType = "Foreign";
+	
+	return foreignData;
+};
+
+/**
+ * Function: setCompressionType
+ *
+ * Sets the CompressionType of the given ForeignData for the given image type.
+ */
+mxVsdxCanvas2D.prototype.setCompressionType = function(foreignData, type)
+{
+	type = type.toUpperCase();
+	
+	if (type != "BMP")
+	{
+		foreignData.setAttribute("CompressionType", type);
+	}
+	else
+	{
+		foreignData.removeAttribute("CompressionType");
+	}
+};
+
+/**
+ * Function: getImageType
+ *
+ * Returns the type of the given image data (png, jpeg, gif, bmp or svg) from
+ * its first bytes and the given Content-Type, or null if the type is unknown.
+ */
+mxVsdxCanvas2D.prototype.getImageType = function(data, contentType)
+{
+	var head = String.fromCharCode.apply(null, new Uint8Array(data, 0,
+		Math.min(data.byteLength, 4096)));
+	contentType = (contentType != null) ?
+		contentType.split(";")[0].trim().toLowerCase() : "";
+	
+	// Removes the UTF-8 byte order mark of text files
+	if (head.charCodeAt(0) == 0xEF && head.charCodeAt(1) == 0xBB &&
+		head.charCodeAt(2) == 0xBF)
+	{
+		head = head.substring(3);
+	}
+	
+	if (Editor.isPngData(head))
+	{
+		return "png";
+	}
+	else if (Editor.isJpgData(head))
+	{
+		return "jpeg";
+	}
+	else if (head.substring(0, 4) == "GIF8")
+	{
+		return "gif";
+	}
+	else if (head.substring(0, 2) == "BM")
+	{
+		return "bmp";
+	}
+	else if (contentType == "image/svg+xml" || (contentType != "text/html" &&
+		/^\s*<(\?xml|!--|!doctype\s+svg\b|svg\b)/i.test(head) &&
+		head.indexOf("<svg") >= 0))
+	{
+		return "svg";
+	}
+	
+	return null;
 };
 
 
@@ -470,19 +705,17 @@ mxVsdxCanvas2D.prototype.convertSvg2Png = function(svgData, w, h, isBase64, call
 		
 		if (!isBase64)
 		{
-			if (typeof svgData !== "string")
-			{
-				svgData = String.fromCharCode.apply(null, new Uint8Array(svgData));
-			}
-			svgData = ((window.btoa) ? btoa(svgData) : Base64.encode(svgData, true));
+			svgData = String.fromCharCode.apply(null, new Uint8Array(svgData));
+			
+			svgData =  ((window.btoa)? btoa(svgData) : Base64.encode(svgData, true));
 		}
 		
 		var svgUrl = "data:image/svg+xml;base64," + svgData;  
 			
-	    var img = new Image();
+	    var img = new Image;
 	
 		img.onload = function () {
-			canvas.width = Math.max(this.width, w);
+			canvas.width = Math.max(this.width ,w);
 			canvas.height = Math.max(this.height, h);
 			
 		    ctx.drawImage(this, 0, 0, canvas.width, canvas.height);     
@@ -491,7 +724,7 @@ mxVsdxCanvas2D.prototype.convertSvg2Png = function(svgData, w, h, isBase64, call
 		    {
 		    	callback(canvas.toDataURL("image/png"));
 		    }
-		    catch(e){}
+		    catch(e){}//ignore
 
 		    that.filesLoading--;
 	    	
@@ -506,9 +739,9 @@ mxVsdxCanvas2D.prototype.convertSvg2Png = function(svgData, w, h, isBase64, call
 
 			try
 		    {
-		    	callback(svgData);
+		    	callback(svgData); //Error, just return the original data!
 		    }
-		    catch(e){}
+		    catch(e){}//ignore
 
 		    that.filesLoading--;
 		    
@@ -526,9 +759,9 @@ mxVsdxCanvas2D.prototype.convertSvg2Png = function(svgData, w, h, isBase64, call
 		
 		try
 		{
-			callback(svgData);
+			callback(svgData); //just to keep going!
 	    }
-	    catch(err){}
+	    catch(e){}//ignore
 
 		this.filesLoading--;
 
@@ -543,7 +776,7 @@ mxVsdxCanvas2D.prototype.convertSvg2Png = function(svgData, w, h, isBase64, call
 /**
  * Function: image
  * 
- * Add image to vsdx file as a media (Foreign Object), reusing duplicate images on the same page.
+ * Add image to vsdx file as a media (Foreign Object)
  */
 mxVsdxCanvas2D.prototype.image = function(x, y, w, h, src, aspect, flipH, flipV)
 {
@@ -551,137 +784,202 @@ mxVsdxCanvas2D.prototype.image = function(x, y, w, h, src, aspect, flipH, flipV)
 	var s = this.state;
 	w = w * s.scale;
 	h = h * s.scale;
-	
-	if (this.imageMap == null)
+
+	// Stores an image once per page: SVG images and URLs, which may be SVG
+	// images, are converted to PNG images of their size, so the size is part
+	// of their key
+	var isData = src.indexOf("data:") == 0;
+	var imgKey = (isData && !/^data:image\/svg/i.test(src)) ? src :
+		src + "\n" + w + "x" + h;
+	var shapeImg = (this.imageCache != null) ? this.imageCache[imgKey] : null;
+
+	if (shapeImg != null)
 	{
-		this.imageMap = {};
+		this.shapeImg = shapeImg;
+		this.writeImageCells(x, y, w, h);
+
+		return;
 	}
 
-	var cachedImg = this.imageMap[src];
-	if (cachedImg != null)
+	var imgName = this.pageIndex + "_image" + (this.images.length + 1) + "."; 
+	shapeImg = {nodes: []};
+	var type;
+	if (isData)
 	{
-		this.shapeImg = { type: cachedImg.type, id: cachedImg.id };
-	}
-	else
-	{
-		var imgIndex = this.images.length + 1;
-		var imgName = this.pageIndex + "_image" + imgIndex + "."; 
-		var type = "png";
+		var comma = src.indexOf(",");
+		var header = src.substring(5, Math.max(5, comma)); //5 is the length of "data:"
+		var base64 = src.substring(comma + 1);
+		var mime = header.split(";")[0];
 
-		if (src.indexOf("data:") == 0)
+		// Removes path separators from the name of the media file
+		type = mime.substring(mime.indexOf("/") + 1).replace(/[^\w+.-]/g, "");
+
+		// Converts URL encoded data (eg. UTF-8 SVG images) to base64
+		if (header.substring(header.length - 7) != ";base64")
 		{
-			var p = src.indexOf("base64,");
-			if (p > 0)
+			try
 			{
-				var base64 = src.substring(p + 7);
-				type = src.substring(11, p - 1); // after "data:image/"
-				if (type.indexOf("svg") == 0)
-				{
-					type = "png";
-					imgName += type;
-					if (typeof document !== "undefined" && document.createElement && typeof Image !== "undefined")
-					{
-						this.convertSvg2Png(base64, w, h, true, function(pngData) {
-							var dIdx = pngData.indexOf("base64,");
-							that.zip.file("visio/media/" + imgName, dIdx >= 0 ? pngData.substring(dIdx + 7) : pngData, {base64: true});
-						});
-					}
-					else
-					{
-						this.zip.file("visio/media/" + imgName, base64, {base64: true});
-					}
-				}
-				else
-				{
-					if (type.indexOf(";") > 0) type = type.substring(0, type.indexOf(";"));
-					imgName += type;
-					this.zip.file("visio/media/" + imgName, base64, {base64: true});
-				}
+				base64 = Graph.base64EncodeUnicode(decodeURIComponent(base64));
 			}
-			else
+			catch (e)
 			{
-				var commaIdx = src.indexOf(",");
-				var rawData = commaIdx >= 0 ? decodeURIComponent(src.substring(commaIdx + 1)) : "";
-				type = "png";
-				imgName += type;
-				if (typeof document !== "undefined" && document.createElement && typeof Image !== "undefined")
-				{
-					this.convertSvg2Png(rawData, w, h, false, function(pngData) {
-						var dIdx = pngData.indexOf("base64,");
-						that.zip.file("visio/media/" + imgName, dIdx >= 0 ? pngData.substring(dIdx + 7) : pngData, {base64: true});
-					});
-				}
-				else
-				{
-					this.zip.file("visio/media/" + imgName, rawData);
-				}
+				// Ignores images with invalid data
+				return;
 			}
 		}
-		else if (typeof window !== "undefined" && window.XMLHttpRequest)
-		{
-			var convertedSrc = (this.converter != null) ? this.converter.convert(src) : src;
-			this.filesLoading++;
-			
-			var cleanUrl = convertedSrc.split("?")[0].split("#")[0];
-			var p = cleanUrl.lastIndexOf(".");
-			type = (p >= 0) ? cleanUrl.substring(p + 1).toLowerCase() : "png";
-			
-			var convertSvg = false;
-			if (type.indexOf("svg") == 0) 
-			{
-				type = "png";
-				convertSvg = true;
-			}
 
+		//SVG files cannot be embedded in vsdx files, TODO convert them to a visio shape
+		if (type.indexOf('svg') == 0) {
+			type = 'png';
 			imgName += type;
-
-			var xhr = new XMLHttpRequest();
-			xhr.open('GET', convertedSrc, true);
-			xhr.responseType = 'arraybuffer';
-			xhr.onreadystatechange = function(e) 
-			{
-			    if (this.readyState == 4) 
-			    {
-			    	if (this.status == 200)
-		    		{
-			    		if (convertSvg)
-		    			{
-			    			that.convertSvg2Png(this.response, w, h, false, function(pngData) {
-			    				var dIdx = pngData.indexOf("base64,");
-			    				that.zip.file("visio/media/" + imgName, dIdx >= 0 ? pngData.substring(dIdx + 7) : pngData, {base64: true});
-			    			});
-			    		}
-			    		else
-			    		{
-			    			that.zip.file("visio/media/" + imgName, this.response);
-			    		}
-		    		}
-			    	
-			    	that.filesLoading--;
-			    	
-			    	if (that.filesLoading == 0)
-			    	{
-			    		that.onFilesLoaded();
-			    	}
-			    }
-			};
-			xhr.send();
+			this.convertSvg2Png(base64, w, h, true, function(pngData){
+				that.zip.file("visio/media/" + imgName, pngData.substring(22), {base64: true}); //22 is the length of "data:image/png;base64,"
+			});
 		}
+		else
+		{
+			imgName += type;
+			this.zip.file("visio/media/" + imgName, base64, {base64: true});
+		}
+	}
+	else if (window.XMLHttpRequest) //URL src, fetch it
+	{
+		src = this.converter.convert(src);
+		this.filesLoading++;
+		
+		// The type of the URL is only used if the response has an unknown type
+		var path = src.split(/[?#]/)[0];
+		var urlType = path.substring(path.lastIndexOf(".") + 1).replace(/[^\w+.-]/g, "");
+		var images = this.images;
+		var index = images.length;
+		var baseName = imgName;
+		type = (urlType.indexOf('svg') == 0) ? 'png' : urlType;
+		imgName += type;
 
-		this.images.push(imgName);
-		// Add 1 to the id as rId1 is reserved for the edges master
-		var rIdNum = this.images.length + 1;
-		this.shapeImg = { type: type, id: rIdNum };
-		this.imageMap[src] = { name: imgName, type: type, id: rIdNum };
+		//The old browsers binary workaround doesn't work with jszip and converting to base64 encoding doesn't work also
+		var xhr = new XMLHttpRequest();
+		xhr.open('GET', src, true);
+		xhr.responseType = 'arraybuffer';
+		xhr.onreadystatechange = function(e) 
+		{
+		    if (this.readyState == 4) 
+		    {
+		    	if (this.status == 200)
+	    		{
+		    		// Takes the type from the response, as URLs may not match it
+		    		// (eg. PNG URLs that redirect to SVG images), and updates the
+		    		// name and the ForeignData, which are written after loading
+		    		var mediaType = that.getImageType(this.response,
+		    			this.getResponseHeader("Content-Type"));
+		    		
+		    		if (mediaType == null || (mediaType == "jpeg" && urlType == "jpg"))
+		    		{
+		    			mediaType = urlType;
+		    		}
+		    		
+		    		var convertSvg = mediaType.indexOf('svg') == 0;
+		    		shapeImg.type = (convertSvg) ? 'png' : mediaType;
+		    		var name = baseName + shapeImg.type;
+		    		images[index] = name;
+		    		
+		    		for (var i = 0; i < shapeImg.nodes.length; i++)
+		    		{
+		    			that.setCompressionType(shapeImg.nodes[i], shapeImg.type);
+		    		}
+		    		
+		    		//SVG files cannot be embedded in vsdx files, TODO convert them to a visio shape
+		    		if (convertSvg)
+	    			{
+		    			that.convertSvg2Png(this.response, w, h, false, function(pngData){
+		    				that.zip.file("visio/media/" + name, pngData.substring(22), {base64: true}); //22 is the length of "data:image/png;base64,"
+		    			});
+		    		}
+		    		else
+		    		{
+		    			that.zip.file("visio/media/" + name, this.response);
+		    		}
+	    		}
+		    	
+		    	that.filesLoading--;
+		    	
+		    	if (that.filesLoading == 0)
+		    	{
+		    		that.onFilesLoaded();
+		    	}
+		    }
+		};
+		xhr.send();
 	}
 
-	aspect = (aspect != null) ? aspect : true;
-	flipH = (flipH != null) ? flipH : false;
-	flipV = (flipV != null) ? flipV : false;
+	this.images.push(imgName);
+	
+	//TODO can a shape has more than one image?
+	//We add one to the id as rId1 is reserved for the edges master
+	shapeImg.type = type;
+	shapeImg.id = this.images.length + 1;
+	this.shapeImg = shapeImg;
 
-	if (flipH) this.shape.appendChild(this.createCellElem("FlipX", 1));
-	if (flipV) this.shape.appendChild(this.createCellElem("FlipY", 1));
+	if (this.imageCache != null)
+	{
+		this.imageCache[imgKey] = shapeImg;
+	}
 
+	//TODO support aspect, flipH and flipV
+	this.writeImageCells(x, y, w, h);
+	
+//	var s = this.state;
+//	x += s.dx;
+//	y += s.dy;
+//	
+//	if (s.alpha < 1 || s.fillAlpha < 1)
+//	{
+//		node.setAttribute('opacity', s.alpha * s.fillAlpha);
+//	}
+//	
+//	var tr = this.state.transform || '';
+//	
+//	if (flipH || flipV)
+//	{
+//		var sx = 1;
+//		var sy = 1;
+//		var dx = 0;
+//		var dy = 0;
+//		
+//		if (flipH)
+//		{
+//			sx = -1;
+//			dx = -w - 2 * x;
+//		}
+//		
+//		if (flipV)
+//		{
+//			sy = -1;
+//			dy = -h - 2 * y;
+//		}
+//		
+//		// Adds image tansformation to existing transform
+//		tr += 'scale(' + sx + ',' + sy + ')translate(' + (dx * s.scale) + ',' + (dy * s.scale) + ')';
+//	}
+//
+//	if (tr.length > 0)
+//	{
+//		node.setAttribute('transform', tr);
+//	}
+//	
+//	if (!this.pointerEvents)
+//	{
+//		node.setAttribute('pointer-events', 'none');
+//	}
+};
+
+/**
+ * Function: writeImageCells
+ * 
+ * Writes the position and the size of the image of the shape, w and h scaled.
+ */
+mxVsdxCanvas2D.prototype.writeImageCells = function(x, y, w, h)
+{
+	var s = this.state;
 	var geo = this.xmGeo;
 	x = (x - geo.x + s.dx) * s.scale;
 	y = (geo.height - y + geo.y - s.dy) * s.scale;
@@ -693,329 +991,28 @@ mxVsdxCanvas2D.prototype.image = function(x, y, w, h, src, aspect, flipH, flipV)
 };
 
 /**
- * Helper to normalize CSS/HTML colors to #rrggbb for Visio Character cells.
- */
-mxVsdxCanvas2D.prototype.normalizeColor = function(color, defaultColor)
-{
-	if (!color || color === "none" || color === "inherit" || color === "initial" || color === "transparent")
-	{
-		return defaultColor || null;
-	}
-	if (color === "default")
-	{
-		return defaultColor || "#000000";
-	}
-	if (typeof mxUtils !== "undefined" && mxUtils.isLightDarkColor && mxUtils.isLightDarkColor(color))
-	{
-		color = mxUtils.parseLightDarkColor(color).light;
-	}
-	var hex = (typeof mxUtils !== "undefined" && mxUtils.rgba2hex) ? mxUtils.rgba2hex(color) : color;
-	if (!hex || hex === "none" || hex === "default")
-	{
-		return defaultColor || null;
-	}
-	hex = String(hex).trim();
-	if (/^#[0-9a-fA-F]{3}$/.test(hex))
-	{
-		hex = "#" + hex[1] + hex[1] + hex[2] + hex[2] + hex[3] + hex[3];
-	}
-	if (/^#[0-9a-fA-F]{6}$/.test(hex))
-	{
-		return hex.toLowerCase();
-	}
-	return defaultColor || null;
-};
-
-/**
- * Helper to parse inline style string into a key-value map.
- */
-mxVsdxCanvas2D.prototype.parseInlineStyle = function(styleAttr)
-{
-	var map = {};
-	if (!styleAttr) return map;
-	var parts = String(styleAttr).split(";");
-	for (var i = 0; i < parts.length; i++)
-	{
-		var kv = parts[i].split(":");
-		if (kv.length >= 2)
-		{
-			var k = kv[0].trim().toLowerCase();
-			var v = kv.slice(1).join(":").trim();
-			if (k && v) map[k] = v;
-		}
-	}
-	return map;
-};
-
-/**
- * Helper to parse HTML or plain text into an array of paragraphs,
- * where each paragraph is { align, bullet, runs: [ { text, fontColor, fontSize, fontFamily, bold, italic, underline, strikethrough, pos } ] }.
- */
-mxVsdxCanvas2D.prototype.parseTextParagraphs = function(str, format, baseStyle)
-{
-	var that = this;
-	var paragraphs = [];
-	var currentPara = {
-		align: baseStyle.align,
-		bullet: 0,
-		runs: []
-	};
-
-	var flushParagraph = function(nextAlign, nextBullet)
-	{
-		paragraphs.push(currentPara);
-		currentPara = {
-			align: nextAlign != null ? nextAlign : baseStyle.align,
-			bullet: nextBullet != null ? nextBullet : 0,
-			runs: []
-		};
-	};
-
-	var addRun = function(txt, style)
-	{
-		if (txt == null || txt === "") return;
-		var parts = String(txt).split("\n");
-		for (var i = 0; i < parts.length; i++)
-		{
-			if (i > 0)
-			{
-				flushParagraph(style.align, style.bullet);
-			}
-			if (parts[i].length > 0)
-			{
-				currentPara.runs.push({
-					text: parts[i],
-					fontColor: style.fontColor,
-					fontSize: style.fontSize,
-					fontFamily: style.fontFamily,
-					bold: !!style.bold,
-					italic: !!style.italic,
-					underline: !!style.underline,
-					strikethrough: !!style.strikethrough,
-					pos: style.pos || 0
-				});
-			}
-		}
-	};
-
-	if (format !== "html")
-	{
-		addRun(String(str), baseStyle);
-		paragraphs.push(currentPara);
-		return paragraphs;
-	}
-
-	var htmlStr = String(str);
-	if (mxUtils.getValue(this.cellState.style, 'nl2Br', '1') != '0')
-	{
-		htmlStr = htmlStr.replace(/\r\n/g, '\n').replace(/\n/g, '<br/>');
-	}
-	if (typeof Graph !== "undefined" && Graph.sanitizeHtml)
-	{
-		htmlStr = Graph.sanitizeHtml(htmlStr);
-	}
-
-	var container = null;
-	if (typeof document !== "undefined" && document.createElement)
-	{
-		if (this.html2txtDiv == null)
-		{
-			this.html2txtDiv = document.createElement("div");
-		}
-		this.html2txtDiv.innerHTML = htmlStr;
-		container = this.html2txtDiv;
-	}
-	else
-	{
-		// Fallback XML/HTML parser for headless environments without document.createElement("div")
-		try
-		{
-			var wrapped = "<div>" + htmlStr.replace(/<br\s*>/gi, "<br/>").replace(/<hr\s*>/gi, "<hr/>") + "</div>";
-			container = mxUtils.parseXml(wrapped).documentElement;
-		}
-		catch (e)
-		{
-			var stripped = htmlStr.replace(/<br\s*\/?>/gi, "\n").replace(/<\/(div|p|li|h[1-6]|tr)>/gi, "\n").replace(/<[^>]+>/g, "");
-			addRun(stripped, baseStyle);
-			paragraphs.push(currentPara);
-			return paragraphs;
-		}
-	}
-
-	var htmlFontSizeMap = { "1": 8, "2": 10, "3": 12, "4": 14, "5": 18, "6": 24, "7": 36 };
-	var blockTags = { "DIV": 1, "P": 1, "H1": 1, "H2": 1, "H3": 1, "H4": 1, "H5": 1, "H6": 1, "LI": 1, "UL": 1, "OL": 1, "BLOCKQUOTE": 1, "TR": 1, "TABLE": 1 };
-
-	var walkNodes = function(nodes, pStyle)
-	{
-		var olCounter = 1;
-		for (var i = 0; i < nodes.length; i++)
-		{
-			var node = nodes[i];
-			if (node.nodeType === 3) // Text node
-			{
-				var txt = node.nodeValue || node.textContent || "";
-				if (txt.length > 0)
-				{
-					addRun(txt, pStyle);
-				}
-			}
-			else if (node.nodeType === 1) // Element node
-			{
-				var tag = (node.nodeName || node.tagName || "").toUpperCase();
-				if (tag === "BR")
-				{
-					flushParagraph(pStyle.align, pStyle.bullet);
-					continue;
-				}
-
-				var inlineMap = that.parseInlineStyle(node.getAttribute ? node.getAttribute("style") : "");
-				var cStyle = {
-					fontColor: pStyle.fontColor,
-					fontSize: pStyle.fontSize,
-					fontFamily: pStyle.fontFamily,
-					align: pStyle.align,
-					bold: pStyle.bold,
-					italic: pStyle.italic,
-					underline: pStyle.underline,
-					strikethrough: pStyle.strikethrough,
-					pos: pStyle.pos,
-					bullet: pStyle.bullet,
-					inOL: pStyle.inOL
-				};
-
-				// Tag-based styling
-				if (tag === "B" || tag === "STRONG" || /^H[1-6]$/.test(tag)) cStyle.bold = true;
-				if (tag === "I" || tag === "EM") cStyle.italic = true;
-				if (tag === "U" || tag === "INS") cStyle.underline = true;
-				if (tag === "S" || tag === "STRIKE" || tag === "DEL") cStyle.strikethrough = true;
-				if (tag === "SUP") cStyle.pos = 1;
-				if (tag === "SUB") cStyle.pos = 2;
-
-				if (tag === "FONT" && node.getAttribute)
-				{
-					var fc = node.getAttribute("color");
-					if (fc) cStyle.fontColor = that.normalizeColor(fc, cStyle.fontColor);
-					var ff = node.getAttribute("face");
-					if (ff) cStyle.fontFamily = ff.replace(/['"]/g, "");
-					var fs = node.getAttribute("size");
-					if (fs && htmlFontSizeMap[fs]) cStyle.fontSize = htmlFontSizeMap[fs];
-				}
-
-				// Inline CSS overrides
-				if (inlineMap["font-weight"])
-				{
-					var fw = inlineMap["font-weight"].toLowerCase();
-					cStyle.bold = (fw === "bold" || fw === "bolder" || parseInt(fw, 10) >= 600);
-				}
-				if (inlineMap["font-style"])
-				{
-					var fst = inlineMap["font-style"].toLowerCase();
-					cStyle.italic = (fst === "italic" || fst === "oblique");
-				}
-				var tdec = (inlineMap["text-decoration"] || inlineMap["text-decoration-line"] || "").toLowerCase();
-				if (tdec)
-				{
-					if (tdec.indexOf("underline") >= 0) cStyle.underline = true;
-					if (tdec.indexOf("line-through") >= 0) cStyle.strikethrough = true;
-					if (tdec === "none")
-					{
-						cStyle.underline = false;
-						cStyle.strikethrough = false;
-					}
-				}
-				if (inlineMap["color"])
-				{
-					cStyle.fontColor = that.normalizeColor(inlineMap["color"], cStyle.fontColor);
-				}
-				if (inlineMap["font-family"])
-				{
-					cStyle.fontFamily = inlineMap["font-family"].replace(/['"]/g, "").split(",")[0].trim();
-				}
-				if (inlineMap["font-size"])
-				{
-					var rawFs = inlineMap["font-size"].toLowerCase();
-					var numFs = parseFloat(rawFs);
-					if (!isNaN(numFs) && numFs > 0)
-					{
-						if (rawFs.indexOf("em") > 0) cStyle.fontSize = (pStyle.fontSize || 12) * numFs;
-						else if (rawFs.indexOf("%") > 0) cStyle.fontSize = (pStyle.fontSize || 12) * (numFs / 100);
-						else cStyle.fontSize = numFs;
-					}
-				}
-
-				var alignAttr = inlineMap["text-align"] || (node.getAttribute ? node.getAttribute("align") : null);
-				if (alignAttr)
-				{
-					cStyle.align = alignAttr.toLowerCase().trim();
-				}
-
-				var isBlock = !!blockTags[tag] || inlineMap["display"] === "block";
-
-				if (tag === "UL")
-				{
-					cStyle.bullet = 1;
-					cStyle.inOL = false;
-					if (!alignAttr) cStyle.align = "left";
-				}
-				else if (tag === "OL")
-				{
-					cStyle.bullet = 0;
-					cStyle.inOL = true;
-					if (!alignAttr) cStyle.align = "left";
-				}
-
-				if (isBlock && currentPara.runs.length > 0)
-				{
-					flushParagraph(cStyle.align, cStyle.bullet);
-				}
-				else if (isBlock)
-				{
-					currentPara.align = cStyle.align;
-					currentPara.bullet = cStyle.bullet;
-				}
-
-				if (tag === "LI" && cStyle.inOL)
-				{
-					addRun((olCounter++) + ". ", cStyle);
-				}
-
-				if (node.childNodes && node.childNodes.length > 0)
-				{
-					// Special case: <div><br></div> represents an explicit blank line
-					if (isBlock && node.childNodes.length === 1 &&
-						node.childNodes[0].nodeType === 1 &&
-						(node.childNodes[0].nodeName || "").toUpperCase() === "BR")
-					{
-						flushParagraph(pStyle.align, pStyle.bullet);
-					}
-					else
-					{
-						walkNodes(node.childNodes, cStyle);
-					}
-				}
-
-				if (isBlock && currentPara.runs.length > 0)
-				{
-					flushParagraph(pStyle.align, pStyle.bullet);
-				}
-			}
-		}
-	};
-
-	walkNodes(container.childNodes, baseStyle);
-
-	if (currentPara.runs.length > 0 || paragraphs.length === 0)
-	{
-		paragraphs.push(currentPara);
-	}
-
-	return paragraphs;
-};
-
-/**
  * Function: text
  * 
- * Paints the given text into Visio Character, Paragraph, and Text elements.
+ * Paints the given text. Possible values for format are empty string for
+ * plain text and html for HTML markup. HTML labels
+ * are not available as part of shapes with no foreignObject support in SVG
+ * (eg. IE9, IE10).
+ * 
+ * Parameters:
+ * 
+ * x - Number that represents the x-coordinate of the text.
+ * y - Number that represents the y-coordinate of the text.
+ * w - Number that represents the available width for the text or 0 for automatic width.
+ * h - Number that represents the available height for the text or 0 for automatic height.
+ * str - String that specifies the text to be painted.
+ * align - String that represents the horizontal alignment.
+ * valign - String that represents the vertical alignment.
+ * wrap - Boolean that specifies if word-wrapping is enabled. Requires w > 0.
+ * format - Empty string for plain text or 'html' for HTML markup.
+ * overflow - Specifies the overflow behaviour of the label. Requires w > 0 and/or h > 0.
+ * clip - Boolean that specifies if the label should be clipped. Requires w > 0 and/or h > 0.
+ * rotation - Number that specifies the angle of the rotation around the anchor point of the text.
+ * dir - Optional string that specifies the text direction. Possible values are rtl and lrt.
  */
 mxVsdxCanvas2D.prototype.text = function(x, y, w, h, str, align, valign, wrap, format, overflow, clip, rotation, dir)
 {
@@ -1027,34 +1024,54 @@ mxVsdxCanvas2D.prototype.text = function(x, y, w, h, str, align, valign, wrap, f
 			str = mxUtils.getOuterHtml(str);
 		}
 
-		var cellStyle = (this.cellState != null && this.cellState.style != null) ? this.cellState.style : {};
-		var baseFontSize = parseFloat(mxUtils.getValue(cellStyle, mxConstants.STYLE_FONTSIZE, mxConstants.DEFAULT_FONTSIZE || 12));
-		var baseFontFamily = mxUtils.getValue(cellStyle, mxConstants.STYLE_FONTFAMILY, mxConstants.DEFAULT_FONTFAMILY || "Calibri");
-		var baseFontColor = this.normalizeColor(mxUtils.getValue(cellStyle, mxConstants.STYLE_FONTCOLOR, "#000000"), "#000000");
-		var baseFontStyle = parseInt(mxUtils.getValue(cellStyle, mxConstants.STYLE_FONTSTYLE, 0), 10) || 0;
-		var baseAlign = align || mxUtils.getValue(cellStyle, mxConstants.STYLE_ALIGN, "center");
-		var baseValign = valign || mxUtils.getValue(cellStyle, mxConstants.STYLE_VERTICAL_ALIGN, "middle");
-
-		var baseStyle = {
-			fontColor: baseFontColor,
-			fontSize: baseFontSize,
-			fontFamily: baseFontFamily,
-			align: baseAlign,
-			bold: (baseFontStyle & 1) !== 0,
-			italic: (baseFontStyle & 2) !== 0,
-			underline: (baseFontStyle & 4) !== 0,
-			strikethrough: (baseFontStyle & 8) !== 0,
-			pos: 0,
-			bullet: 0
-		};
-
-		var paragraphs = this.parseTextParagraphs(str, format, baseStyle);
-
+		// Text that the shape paints itself uses the font of the canvas, which
+		// the shape sets, the label the font of the cell (see paintingLabel)
 		var s = this.state;
+		var fontStyle = mxUtils.getValue(that.cellState.style, "fontStyle", 0);
+		var font = (this.paintingLabel) ? {fontColor: this.getPaintColor(that.cellState.style["fontColor"]),
+				fontSize: that.cellState.style["fontSize"],
+				fontFamily: that.cellState.style["fontFamily"],
+				bold: (fontStyle & mxConstants.FONT_BOLD) != 0,
+				italic: (fontStyle & mxConstants.FONT_ITALIC) != 0,
+				underline: (fontStyle & mxConstants.FONT_UNDERLINE) != 0} :
+			{fontColor: this.getPaintColor(s.fontColor), fontSize: s.fontSize,
+				// First font of a CSS list, as Visio takes one font
+				fontFamily: (s.fontFamily != null) ? String(s.fontFamily).split(',')[0].
+					replace(/["']/g, '').trim() : null,
+				bold: (s.fontStyle & mxConstants.FONT_BOLD) != 0,
+				italic: (s.fontStyle & mxConstants.FONT_ITALIC) != 0,
+				underline: (s.fontStyle & mxConstants.FONT_UNDERLINE) != 0};
+
+		//This is the case with edges
+		if (w == 0 && h == 0)
+		{
+			var strSize = mxUtils.getSizeForString(str, font.fontSize, font.fontFamily);
+			w = strSize.width * 2;
+			h = strSize.height * 2;
+		}
+		
+		//TODO support HTML text formatting and remaining attributes
+		if (format == 'html')
+    	{
+    		if (mxUtils.getValue(this.cellState.style, 'nl2Br', '1') != '0')
+			{
+				// Removes newlines from HTML and converts breaks to newlines
+				// to match the HTML output in plain text
+    			str = str.replace(/\n/g, '').replace(/<br\s*.?>/g, '\n');
+			}
+    		
+    		// Removes HTML tags
+			if (this.html2txtDiv == null)
+				this.html2txtDiv = document.createElement('div');
+			
+			this.html2txtDiv.innerHTML = Graph.sanitizeHtml(str);
+			str = mxUtils.extractTextWithWhitespace(this.html2txtDiv.childNodes);
+    	}
+		
 		var geo = this.xmGeo;
 
-		var scaledW = w * s.scale;
-		var scaledH = h * s.scale;
+		w = w * s.scale;
+		h = h * s.scale;
 
 		var charSect = this.createElt("Section");
 		charSect.setAttribute('N', 'Character');
@@ -1062,439 +1079,672 @@ mxVsdxCanvas2D.prototype.text = function(x, y, w, h, str, align, valign, wrap, f
 		var pSect = this.createElt("Section");
 		pSect.setAttribute('N', 'Paragraph');
 
-		var textEl = this.createElt("Text");
+		var text = this.createElt("Text");
 
-		var charIndex = 0;
-		var pIndex = 0;
-		var calcW = 0, calcH = 0;
+		var rowIndex = 0, pIndex = 0;
+		var calcW = 0, calcH = 0, lastW = 0, lastH = 0, lineH = 0;
 
-		var isEdge = (geo != null && geo.isEdge) ||
-			(this.cellState != null && this.cellState.view != null && this.cellState.view.graph != null &&
-			 this.cellState.view.graph.getModel().isEdge(this.cellState.cell));
+		// A paragraph ends with a newline, the next text starts one with a pp
+		// marker and its row in the Paragraph section, with a bullet if it is
+		// the first paragraph of an item (itemStart) of a list (bulletDepth > 0)
+		var paraStart = true, bulletDepth = 0, itemStart = false;
 
-		var hpos = mxUtils.getValue(cellStyle, mxConstants.STYLE_LABEL_POSITION, mxConstants.ALIGN_CENTER);
-		var vpos = mxUtils.getValue(cellStyle, mxConstants.STYLE_VERTICAL_LABEL_POSITION, mxConstants.ALIGN_MIDDLE);
-		var isExternalLabel = !isEdge && (hpos !== mxConstants.ALIGN_CENTER || vpos !== mxConstants.ALIGN_MIDDLE);
-		var hasExplicitLabelWidth = cellStyle[mxConstants.STYLE_LABEL_WIDTH] != null;
-		var wrapToWidth = !!(wrap && scaledW > 0 && !isEdge && (!isExternalLabel || hasExplicitLabelWidth));
-
-		var rawLineHeight = parseFloat(mxUtils.getValue(cellStyle, 'lineHeight', '1.2'));
-		var spLineVal = (!isNaN(rawLineHeight) && rawLineHeight > 0) ? (-rawLineHeight) + "" : "-1.2";
-
-		var mapHorzAlign = function(a)
+		// Ends the paragraph of the text before a block. It writes no measured
+		// run, which counted the line of that text again (the text block of a
+		// label aligned at the top or the bottom was placed a line off)
+		var endParagraph = function()
 		{
-			switch (a)
+			text.appendChild(that.xmlDoc.createTextNode("\n"));
+			paraStart = true;
+		};
+		
+		var createTextRow = function(styleMap, charSect, pSect, textEl, txt) 
+		{
+			var fontSize = styleMap['fontSize'];
+			var fontFamily = styleMap['fontFamily'];
+			
+			var strRect = mxUtils.getSizeForString(txt, fontSize, fontFamily);
+			var wrapped = false;
+			
+			if (wrap && strRect.width > w) 
 			{
-				case 'left':
-				case 'start':
-					return (dir === 'rtl' && a === 'start') ? 2 : 0;
-				case 'right':
-				case 'end':
-					return (dir === 'rtl' && a === 'end') ? 0 : 2;
-				case 'justify':
-					return 3;
-				case 'center':
-				default:
-					return 1;
+				strRect = mxUtils.getSizeForString(txt, fontSize, fontFamily, w);
+				wrapped = true;
+			}
+
+			// A label that does not wrap is as wide as its text, also past the
+			// shape (eg. below an icon): Visio would wrap it at a narrower
+			// block until it recalculates TEXTWIDTH (draw2visio)
+			var maxW = (wrap) ? w : Infinity;
+
+			if (styleMap['blockElem'])
+			{
+				lastW += strRect.width;
+				calcW = Math.min(Math.max(calcW, lastW), maxW);
+				lastW = 0;
+				lastH = Math.max(lastH, strRect.height);
+				calcH += lastH + lineH;
+				lineH = lastH;
+				lastH = 0;
+			}
+			else 
+			{
+				lastW += strRect.width;
+				calcW = Math.min(Math.max(calcW, lastW), maxW);
+				lastH = Math.max(lastH, strRect.height);
+				calcH = Math.max(calcH, lastH);
+			}
+			
+			var charRow = that.createElt("Row");
+			charRow.setAttribute('IX', rowIndex);
+			
+			
+			if (styleMap['fontColor'])	charRow.appendChild(that.createCellElem("Color", mxUtils.rgba2hex(styleMap['fontColor'])));
+			
+			if (fontSize)	charRow.appendChild(that.createCellElemScaled("Size", fontSize * 0.97)); //the magic number 0.97 is needed such that text do not overflow
+			
+			if (fontFamily)	charRow.appendChild(that.createCellElem("Font", fontFamily));
+			
+			//0x00 No format
+			//0x01 Specifies that the text run has a bold character property. 
+			//0x02 Specifies that the text run has an italic character property. 
+			//0x04 Specifies that the text run has an underline character property. 
+			//0x08 Specifies that the text run has a small caps character property.
+			var style = 0;
+			if (styleMap['bold']) style |= 0x1;
+			if (styleMap['italic']) style |= 0x2;
+			if (styleMap['underline']) style |= 0x4;
+			
+			charRow.appendChild(that.createCellElem("Style", style));
+			charRow.appendChild(that.createCellElem("Case", "0"));
+			// 1 superscript, 2 subscript (draw2visio)
+			charRow.appendChild(that.createCellElem("Pos", (styleMap['pos'] != null) ? styleMap['pos'] : "0"));
+
+			if (styleMap['strike'])
+			{
+				charRow.appendChild(that.createCellElem("Strikethru", "1"));
+			}
+
+			charRow.appendChild(that.createCellElem("FontScale", "1"));
+			charRow.appendChild(that.createCellElem("Letterspace", "0"));
+			
+			charSect.appendChild(charRow);
+
+			var cp = that.createElt("cp");
+			cp.setAttribute('IX', rowIndex++);
+			textEl.appendChild(cp);
+
+			var content = txt + (styleMap['blockElem']? "\n" : "");
+
+			if (paraStart && content.length > 0)
+			{
+				var pRow = that.createElt("Row");
+				pRow.setAttribute('IX', pIndex);
+				
+				var align = 1; //center is default
+				
+				switch(styleMap['align'])
+				{
+					case 'left': align = 0; break;
+					case 'center': align = 1; break;
+					case 'right': align = 2; break;
+					case 'start': align = 0; break; //TODO check right-to-left
+					case 'end': align = 2; break; //TODO check right-to-left
+					case 'justify': align = 0; break;
+					default:
+						align = 1;
+				}
+				
+				pRow.appendChild(that.createCellElem("HorzAlign", align));
+
+				// 120% of the font size, the line height of draw.io
+				pRow.appendChild(that.createCellElem("SpLine", "-1.2"));
+
+				// One bullet per item, as the browser paints it: the lines after
+				// a break or a nested list in the item have none
+				if (bulletDepth > 0 && itemStart)
+				{
+					pRow.appendChild(that.createCellElem("Bullet", "1"));
+				}
+
+				itemStart = false;
+
+				pSect.appendChild(pRow);
+				
+				var pp = that.createElt("pp");
+				pp.setAttribute('IX', pIndex++);
+				textEl.appendChild(pp);
+				paraStart = false;
+			}
+
+			if (content.length > 0)
+			{
+				textEl.appendChild(that.xmlDoc.createTextNode(content));
+				paraStart = content.charAt(content.length - 1) == "\n";
 			}
 		};
 
-		var lastHorzAlign = null;
-		var lastBullet = null;
-
-		for (var pIdx = 0; pIdx < paragraphs.length; pIdx++)
+		var processNodeChildren = function(ch, pStyle) 
 		{
-			var para = paragraphs[pIdx];
-			var isLastPara = (pIdx === paragraphs.length - 1);
-			var horzAlignVal = mapHorzAlign(para.align);
-			var bulletVal = para.bullet ? "1" : "0";
-
-			// Emit a new Paragraph Row and <pp/> when paragraph formatting changes (or on first paragraph).
-			// Every Paragraph Row must include SpLine (e.g. -1.2) because Visio's StyleSheet only defines
-			// Row IX=0; omitting SpLine on Row IX>=1 causes Visio to default SpLine to 0 (lines overlap).
-			if (pIdx === 0 || horzAlignVal !== lastHorzAlign || bulletVal !== lastBullet)
+			pStyle = pStyle || {};
+			for (var i=0; i<ch.length; i++) 
 			{
-				var pRow = this.createElt("Row");
-				pRow.setAttribute('IX', pIndex);
-				pRow.appendChild(this.createCellElem("IndFirst", "0"));
-				pRow.appendChild(this.createCellElem("IndLeft", "0"));
-				pRow.appendChild(this.createCellElem("IndRight", "0"));
-				pRow.appendChild(this.createCellElem("SpLine", spLineVal));
-				pRow.appendChild(this.createCellElem("SpBefore", "0"));
-				pRow.appendChild(this.createCellElem("SpAfter", "0"));
-				pRow.appendChild(this.createCellElem("HorzAlign", horzAlignVal));
-				pRow.appendChild(this.createCellElem("Bullet", bulletVal));
-				pRow.appendChild(this.createCellElem("BulletStr", ""));
-				pRow.appendChild(this.createCellElem("BulletFont", "0"));
-				pRow.appendChild(this.createCellElem("BulletFontSize", "-1"));
-				pRow.appendChild(this.createCellElem("TextPosAfterBullet", "0"));
-				pRow.appendChild(this.createCellElem("Flags", (dir === "rtl") ? "1" : "0"));
-				pSect.appendChild(pRow);
+				var curCh = ch[i];
+				
+				if (curCh.nodeType == 3) 
+				{ //#text
+					var fontStyle = that.cellState.style["fontStyle"];
+					var styleMap = {
+						fontColor: pStyle['fontColor'] || that.getPaintColor(that.cellState.style["fontColor"]),
+						fontSize: pStyle['fontSize'] || that.cellState.style["fontSize"],
+						fontFamily: pStyle['fontFamily'] || that.cellState.style["fontFamily"],
+						align: pStyle['align'] || that.cellState.style["align"],
+						bold: pStyle['bold'] || (fontStyle & 1),
+						italic: pStyle['italic'] || (fontStyle & 2),
+						underline: pStyle['underline'] || (fontStyle & 4),
+						strike: pStyle['strike'] || (fontStyle & 8),
+						pos: pStyle['pos']
+					};
+					
+					var brNext = false;
+					
+					if (i + 1 < ch.length && ch[i + 1].nodeName.toUpperCase() == 'BR')
+					{
+						brNext = true;
+						i++;
+					}
+					// The labels do not paint spaces at the start of a line
+					// (white-space normal or nowrap), such as those between
+					// two blocks, so they start no paragraph (an empty line or
+					// a lone bullet in Visio)
+					else if (paraStart && /^[ \t\n\r\f]*$/.test(curCh.textContent) &&
+						!/^(pre|break-spaces)/.test(window.getComputedStyle(curCh.parentNode).
+							getPropertyValue('white-space')))
+					{
+						continue;
+					}
+					
+					//VSDX doesn't have numbered list!
+					createTextRow(styleMap, charSect, pSect, text, (pStyle['OL']? pStyle['LiIndex'] + '. ' : '') + curCh.textContent + (brNext? '\n' : ''));
+				} 
+				else if (curCh.nodeType == 1) 
+				{ //element
+					var nodeName = curCh.nodeName.toUpperCase();
+					var chLen = curCh.childNodes.length;
+					var style = window.getComputedStyle(curCh, null);
+					// Chrome gives the computed font-weight as a number (700)
+					var weight = style.getPropertyValue('font-weight');
+					var styleMap = {
+						bold: weight == 'bold' || weight == 'bolder' || parseInt(weight) >= 600 || pStyle['bold'],
+						italic: style.getPropertyValue('font-style') == 'italic' || pStyle['italic'],
+						underline: style.getPropertyValue('text-decoration').indexOf('underline') >= 0 || pStyle['underline'],
+						// text-decoration is not inherited, so the runs in a <s> keep it
+						strike: style.getPropertyValue('text-decoration').indexOf('line-through') >= 0 || pStyle['strike'],
+						pos: (nodeName == 'SUP' || style.getPropertyValue('vertical-align') == 'super') ? '1' :
+							((nodeName == 'SUB' || style.getPropertyValue('vertical-align') == 'sub') ? '2' : pStyle['pos']),
+						align: style.getPropertyValue('text-align'),
+						fontColor: style.getPropertyValue('color'),
+						fontSize: parseFloat(style.getPropertyValue('font-size')),
+						fontFamily: style.getPropertyValue('font-family').replace(/"/g, ''), //remove quotes
+						blockElem: style.getPropertyValue('display') == 'block' || nodeName == "BR" || nodeName == "LI",
+						OL: pStyle['OL'],
+						LiIndex: pStyle['LiIndex']
+					};
+					
+					//VSDX doesn't have numbered list!
+					if (nodeName == "OL")
+					{
+						styleMap['OL'] = true;
+					}
+					else if (nodeName == "LI")
+					{
+						styleMap['LiIndex'] = i + 1;
+						itemStart = true;
+					}
+					
+					if (chLen > 0)
+					{
+						// A block starts a paragraph (the text before it ends
+						// the one before)
+						if (styleMap['blockElem'] && !paraStart)
+						{
+							endParagraph();
+						}
 
-				var pp = this.createElt("pp");
-				pp.setAttribute('IX', pIndex++);
-				textEl.appendChild(pp);
+						// The paragraphs of a list (not of an empty one, which
+						// has no end) have bullets
+						if (nodeName == "UL")
+						{
+							bulletDepth++;
+						}
 
-				lastHorzAlign = horzAlignVal;
-				lastBullet = bulletVal;
-			}
+						processNodeChildren(curCh.childNodes, styleMap);
+						
+						if (nodeName == "UL")
+						{
+							bulletDepth--;
+						}
+						// An item without text gives its bullet to no paragraph
+						// after it
+						else if (nodeName == "LI")
+						{
+							itemStart = false;
+						}
 
-			var paraW = 0;
-			var paraH = 0;
-
-			if (para.runs.length === 0)
-			{
-				// Empty line
-				var emptySize = (typeof mxUtils !== "undefined" && mxUtils.getSizeForString) ?
-					mxUtils.getSizeForString(" ", baseFontSize, baseFontFamily) :
-					{ width: baseFontSize * 0.5, height: baseFontSize * 1.2 };
-				paraH = emptySize.height;
-				if (!isLastPara)
-				{
-					textEl.appendChild(this.xmlDoc.createTextNode("\n"));
+						// A block ends its paragraph, if it has text after the
+						// end of the last paragraph
+						if (!styleMap['blockElem'] || !paraStart)
+						{
+							createTextRow(styleMap, charSect, pSect, text, "");
+						}
+					}
+					else
+					{
+						//VSDX doesn't have numbered list!
+						createTextRow(styleMap, charSect, pSect, text, (pStyle['OL']? pStyle['LiIndex'] + '. ' : '') + curCh.textContent);
+					}
 				}
 			}
-			else
+		};
+		
+		if (format == 'html' && mxClient.IS_SVG && this.paintingLabel)
+		{
+			//Get the actual HTML label node
+			var elt = this.cellState.text.node.getElementsByTagName('div')[mxClient.NO_FO? 0 : 1];
+			
+			if (elt != null)
 			{
-				for (var rIdx = 0; rIdx < para.runs.length; rIdx++)
+				// The label paints light-dark CSS colors, which resolve to the
+				// dark colors in dark mode, so the computed styles are read in
+				// the light color scheme to export the colors of the document
+				var colorScheme = elt.style.colorScheme;
+				elt.style.colorScheme = 'light';
+
+				try
 				{
-					var run = para.runs[rIdx];
-					var isLastRunInPara = (rIdx === para.runs.length - 1);
-					var rFontSize = run.fontSize || baseFontSize;
-					var rFontFamily = run.fontFamily || baseFontFamily;
-					var rFontStyle = (run.bold ? 1 : 0) | (run.italic ? 2 : 0) | (run.underline ? 4 : 0);
-
-					// Preserve leading/trailing spaces during HTML width measurement
-					var measureText = String(run.text).replace(/^ +| +$/g, function(m)
-					{
-						return new Array(m.length + 1).join("\u00a0");
-					});
-
-					var strRect = (typeof mxUtils !== "undefined" && mxUtils.getSizeForString) ?
-						mxUtils.getSizeForString(measureText, rFontSize, rFontFamily, null, rFontStyle) :
-						{ width: run.text.length * rFontSize * (run.bold ? 0.68 : 0.6), height: rFontSize * 1.25 };
-
-					if (wrapToWidth && (paraW + strRect.width) > scaledW && typeof mxUtils !== "undefined" && mxUtils.getSizeForString)
-					{
-						strRect = mxUtils.getSizeForString(measureText, rFontSize, rFontFamily, scaledW, rFontStyle);
-					}
-
-					paraW += strRect.width;
-					paraH = Math.max(paraH, strRect.height);
-
-					var charRow = this.createElt("Row");
-					charRow.setAttribute('IX', charIndex);
-
-					if (run.fontColor)
-					{
-						charRow.appendChild(this.createCellElem("Color", this.normalizeColor(run.fontColor, "#000000")));
-					}
-					if (rFontSize)
-					{
-						// 0.97 factor prevents slight font metric overflow in Visio
-						charRow.appendChild(this.createCellElemScaled("Size", rFontSize * 0.97));
-					}
-					if (rFontFamily)
-					{
-						charRow.appendChild(this.createCellElem("Font", rFontFamily));
-					}
-
-					// Visio Character Style bitmask:
-					// 0x01 = Bold, 0x02 = Italic, 0x04 = Underline, 0x08 = Small caps
-					var styleBits = 0;
-					if (run.bold) styleBits |= 0x01;
-					if (run.italic) styleBits |= 0x02;
-					if (run.underline) styleBits |= 0x04;
-
-					charRow.appendChild(this.createCellElem("Style", styleBits));
-					charRow.appendChild(this.createCellElem("Strikethru", run.strikethrough ? "1" : "0"));
-					charRow.appendChild(this.createCellElem("Case", "0"));
-					charRow.appendChild(this.createCellElem("Pos", (run.pos || 0) + ""));
-					charRow.appendChild(this.createCellElem("FontScale", "1"));
-					charRow.appendChild(this.createCellElem("Letterspace", "0"));
-
-					charSect.appendChild(charRow);
-
-					var cp = this.createElt("cp");
-					cp.setAttribute('IX', charIndex++);
-					textEl.appendChild(cp);
-
-					var outTxt = run.text + (isLastRunInPara && !isLastPara ? "\n" : "");
-					textEl.appendChild(this.xmlDoc.createTextNode(outTxt));
+					processNodeChildren(elt.childNodes, {});
 				}
-			}
-
-			calcW = wrapToWidth ? Math.min(Math.max(calcW, paraW), scaledW) : Math.max(calcW, paraW);
-			calcH += paraH;
-		}
-
-		// Also consult draw.io's actual rendered DOM text boundingBox when available
-		if (this.cellState != null && this.cellState.text != null)
-		{
-			var tShape = this.cellState.text;
-			var tbb = tShape.unrotatedBoundingBox || tShape.boundingBox;
-			var viewScale = (this.cellState.view != null && this.cellState.view.scale) ? this.cellState.view.scale : 1;
-			if (tbb != null && tbb.width > 0 && tbb.height > 0 && (tShape.getTextRotation == null || !tShape.getTextRotation() || tShape.unrotatedBoundingBox != null))
-			{
-				var domW = (tbb.width / viewScale) * s.scale;
-				var domH = (tbb.height / viewScale) * s.scale;
-				calcW = wrapToWidth ? Math.min(Math.max(calcW, domW), scaledW) : Math.max(calcW, domW);
-				calcH = Math.max(calcH, domH);
-			}
-		}
-
-		// Set VerticalAlign on shape (0 = Top, 1 = Middle, 2 = Bottom)
-		var visioValign = 1;
-		if (baseValign === "top") visioValign = 0;
-		else if (baseValign === "bottom") visioValign = 2;
-		this.shape.appendChild(this.createCellElem("VerticalAlign", visioValign));
-
-		if (isEdge)
-		{
-			// 1D connector label positioning:
-			// Zero out default 4pt margins from StyleSheet so tight labels do not wrap prematurely,
-			// and include Visio's TEXTWIDTH/TEXTHEIGHT formulas so the text area grows to fit.
-			this.shape.appendChild(this.createCellElem("LeftMargin", "0"));
-			this.shape.appendChild(this.createCellElem("RightMargin", "0"));
-			this.shape.appendChild(this.createCellElem("TopMargin", "0"));
-			this.shape.appendChild(this.createCellElem("BottomMargin", "0"));
-
-			var boxW = Math.max(scaledW, calcW * 1.25 + baseFontSize, baseFontSize * 2);
-			var boxH = Math.max(scaledH, calcH * 1.2 + baseFontSize * 0.5, baseFontSize * 1.5);
-
-			var lx = (x - geo.x + s.dx) * s.scale;
-			var ly = -(y - geo.y + s.dy) * s.scale;
-
-			if (baseAlign === "left") lx += boxW / 2;
-			else if (baseAlign === "right") lx -= boxW / 2;
-
-			if (baseValign === "top") ly -= boxH / 2;
-			else if (baseValign === "bottom") ly += boxH / 2;
-
-			var txtPinXF = (Math.abs(geo.width) > 1e-6) ? ("Width*" + (+(lx / geo.width).toFixed(6))) : null;
-			var txtPinYF = (Math.abs(geo.height) > 1e-6) ? ("Height*" + (+(ly / geo.height).toFixed(6))) : null;
-
-			this.shape.appendChild(this.createCellElemScaled("TxtPinX", lx, txtPinXF));
-			this.shape.appendChild(this.createCellElemScaled("TxtPinY", ly, txtPinYF));
-			this.shape.appendChild(this.createCellElemScaled("TxtWidth", boxW, "MAX(TEXTWIDTH(TheText),5*Char.Size)"));
-			this.shape.appendChild(this.createCellElemScaled("TxtHeight", boxH, "TEXTHEIGHT(TheText,TxtWidth)"));
-			this.shape.appendChild(this.createCellElemScaled("TxtLocPinX", boxW / 2, "TxtWidth*0.5"));
-			this.shape.appendChild(this.createCellElemScaled("TxtLocPinY", boxH / 2, "TxtHeight*0.5"));
-
-			if (rotation != null && rotation != 0)
-			{
-				this.shape.appendChild(this.createCellElem("TxtAngle", (360 - rotation) * Math.PI / 180));
+				finally
+				{
+					elt.style.colorScheme = colorScheme;
+				}
 			}
 		}
 		else
 		{
-			// 2D vertex label positioning:
-			var scaledGeoW = geo.width * s.scale;
-			var scaledGeoH = geo.height * s.scale;
+			//If it is not HTML or SVG, we fall back to removing html format
+			var styleMap = mxUtils.clone(font);
+			styleMap.align = align;
+			createTextRow(styleMap, charSect, pSect, text, str);
+		}
 
-			var paddedCalcW = calcW * 1.25 + baseFontSize;
-			var paddedCalcH = calcH * 1.2 + baseFontSize * 0.5;
-
-			var boxW = isExternalLabel ?
-				(hasExplicitLabelWidth ? Math.max(scaledW, baseFontSize) : Math.max(paddedCalcW, baseFontSize * 2)) :
-				(wrapToWidth ? Math.max(scaledW, baseFontSize) : Math.max(scaledW, paddedCalcW));
-			var boxH = isExternalLabel ?
-				Math.max(paddedCalcH, baseFontSize * 1.5) :
-				Math.max(scaledH, paddedCalcH);
-
-			// Shape rotation (includes direction=north|south|west rotation if state.shape is present)
-			var shapeRot = (this.cellState != null && this.cellState.shape != null && this.cellState.shape.getShapeRotation) ?
-				(this.cellState.shape.getShapeRotation() || 0) :
-				parseFloat(mxUtils.getValue(cellStyle, mxConstants.STYLE_ROTATION, '0'));
-			var textRot = (rotation != null) ? parseFloat(rotation) : 0;
-
-			// In mxCellRenderer.rotateLabelBounds, (x, y) was rotated around the shape center by textRot.
-			// Undo textRot around the shape center to recover the unrotated anchor (ux, uy):
-			var cellCenterX = (geo.x - s.dx) + geo.width / 2;
-			var cellCenterY = (geo.y - s.dy) + geo.height / 2;
-
-			var ux = x;
-			var uy = y;
-			if (textRot !== 0)
+		// The last paragraph ends with its text: a newline after it is an
+		// empty line in Visio, which also counts in TEXTHEIGHT (draw2visio)
+		for (var node = text.lastChild; node != null; node = node.previousSibling)
+		{
+			if (node.nodeType == 3)
 			{
-				var rad = -textRot * Math.PI / 180;
-				var cos = Math.cos(rad);
-				var sin = Math.sin(rad);
-				var dx0 = x - cellCenterX;
-				var dy0 = y - cellCenterY;
-				ux = cellCenterX + dx0 * cos - dy0 * sin;
-				uy = cellCenterY + dx0 * sin + dy0 * cos;
+				node.nodeValue = node.nodeValue.replace(/\n+$/, '');
+
+				if (node.nodeValue.length > 0)
+				{
+					break;
+				}
 			}
-
-			var deltaRot = textRot - shapeRot;
-
-			// When the label is an unrotated internal label that fits within the shape bounds,
-			// use the full shape box (Width*0.5, Height*0.5, Width*1, Height*1) and express the
-			// label inset via LeftMargin/RightMargin/TopMargin/BottomMargin. This keeps the label
-			// attached to the shape itself in both Visio and draw.io VSDX import.
-			var useInternalFullBox = !isExternalLabel && deltaRot === 0 &&
-				scaledGeoW > 0 && scaledGeoH > 0 &&
-				boxW <= scaledGeoW * 1.05 && boxH <= scaledGeoH * 1.05;
-
-			if (useInternalFullBox)
+			else if (node.nodeName == 'pp')
 			{
-				var relX = (ux - (geo.x - s.dx)) * s.scale;
-				var relY = (uy - (geo.y - s.dy)) * s.scale;
-
-				var leftM = 0, rightM = 0, topM = 0, bottomM = 0;
-				if (baseAlign === "left")
-				{
-					leftM = Math.max(0, relX);
-					rightM = Math.max(0, scaledGeoW - leftM - scaledW);
-				}
-				else if (baseAlign === "right")
-				{
-					rightM = Math.max(0, scaledGeoW - relX);
-					leftM = Math.max(0, scaledGeoW - rightM - scaledW);
-				}
-				else
-				{
-					leftM = rightM = Math.max(0, (scaledGeoW - scaledW) / 2);
-				}
-
-				if (baseValign === "top")
-				{
-					topM = Math.max(0, relY);
-					bottomM = Math.max(0, scaledGeoH - topM - scaledH);
-				}
-				else if (baseValign === "bottom")
-				{
-					bottomM = Math.max(0, scaledGeoH - relY);
-					topM = Math.max(0, scaledGeoH - bottomM - scaledH);
-				}
-				else
-				{
-					topM = bottomM = Math.max(0, (scaledGeoH - scaledH) / 2);
-				}
-
-				this.shape.appendChild(this.createCellElemScaled("LeftMargin", leftM));
-				this.shape.appendChild(this.createCellElemScaled("RightMargin", rightM));
-				this.shape.appendChild(this.createCellElemScaled("TopMargin", topM));
-				this.shape.appendChild(this.createCellElemScaled("BottomMargin", bottomM));
-
-				this.shape.appendChild(this.createCellElemScaled("TxtPinX", scaledGeoW * 0.5, "Width*0.5"));
-				this.shape.appendChild(this.createCellElemScaled("TxtPinY", scaledGeoH * 0.5, "Height*0.5"));
-				this.shape.appendChild(this.createCellElemScaled("TxtWidth", scaledGeoW, "Width*1"));
-				this.shape.appendChild(this.createCellElemScaled("TxtHeight", scaledGeoH, "Height*1"));
-				this.shape.appendChild(this.createCellElemScaled("TxtLocPinX", scaledGeoW * 0.5, "TxtWidth*0.5"));
-				this.shape.appendChild(this.createCellElemScaled("TxtLocPinY", scaledGeoH * 0.5, "TxtHeight*0.5"));
-			}
-			else
-			{
-				// Displaced/external label or rotated/overflowing label:
-				// Zero out margins so the text box size is not shrunk by StyleSheet margins,
-				// and emit Width*/Height* formulas so Visio & draw.io recognize the displaced text box
-				// and let it grow to fit the text.
-				this.shape.appendChild(this.createCellElem("LeftMargin", "0"));
-				this.shape.appendChild(this.createCellElem("RightMargin", "0"));
-				this.shape.appendChild(this.createCellElem("TopMargin", "0"));
-				this.shape.appendChild(this.createCellElem("BottomMargin", "0"));
-
-				var boxCenterX = ux;
-				if (baseAlign === "left") boxCenterX += (boxW / s.scale) / 2;
-				else if (baseAlign === "right") boxCenterX -= (boxW / s.scale) / 2;
-
-				var boxCenterY = uy;
-				if (baseValign === "top") boxCenterY += (boxH / s.scale) / 2;
-				else if (baseValign === "bottom") boxCenterY -= (boxH / s.scale) / 2;
-
-				if (deltaRot !== 0)
-				{
-					var dRad = deltaRot * Math.PI / 180;
-					var dCos = Math.cos(dRad);
-					var dSin = Math.sin(dRad);
-					var dcx = boxCenterX - cellCenterX;
-					var dcy = boxCenterY - cellCenterY;
-					boxCenterX = cellCenterX + dcx * dCos - dcy * dSin;
-					boxCenterY = cellCenterY + dcy * dCos + dcx * dSin;
-				}
-
-				var localPinX = (boxCenterX - geo.x + s.dx) * s.scale;
-				var localPinY = (geo.height - boxCenterY + geo.y - s.dy) * s.scale;
-
-				var pinXF = (scaledGeoW > 1e-6) ? ("Width*" + (+(localPinX / scaledGeoW).toFixed(6))) : null;
-				var pinYF = (scaledGeoH > 1e-6) ? ("Height*" + (+(localPinY / scaledGeoH).toFixed(6))) : null;
-				var txtWF = wrapToWidth && scaledGeoW > 1e-6 ?
-					("Width*" + (+(boxW / scaledGeoW).toFixed(6))) :
-					"Width*0+MAX(TEXTWIDTH(TheText),5*Char.Size)";
-				var txtHF = "Height*0+TEXTHEIGHT(TheText,TxtWidth)";
-
-				this.shape.appendChild(this.createCellElemScaled("TxtPinX", localPinX, pinXF));
-				this.shape.appendChild(this.createCellElemScaled("TxtPinY", localPinY, pinYF));
-				this.shape.appendChild(this.createCellElemScaled("TxtWidth", boxW, txtWF));
-				this.shape.appendChild(this.createCellElemScaled("TxtHeight", boxH, txtHF));
-				this.shape.appendChild(this.createCellElemScaled("TxtLocPinX", boxW / 2, "TxtWidth*0.5"));
-				this.shape.appendChild(this.createCellElemScaled("TxtLocPinY", boxH / 2, "TxtHeight*0.5"));
-
-				if (deltaRot !== 0)
-				{
-					var normAngle = ((360 - deltaRot) % 360 + 360) % 360;
-					this.shape.appendChild(this.createCellElem("TxtAngle", normAngle * Math.PI / 180));
-				}
+				break;
 			}
 		}
 
-		this.shape.appendChild(charSect);
-		this.shape.appendChild(pSect);
-		this.shape.appendChild(textEl);
+		// A Visio shape has one text block. The label is painted first (see
+		// VsdxExport.paintLabel), so more text that the shape paints itself
+		// goes into a shape whose box is the text block (see addTextSubShapes)
+		var target = this.shape;
+
+		if (this.paintingLabel)
+		{
+			this.shapeText = true;
+			this.addLabelCells(target, x, y, (wrap) ? Math.max(w, calcW) : ((calcW > 0) ? calcW : w),
+				(calcH > 0) ? calcH : h, align, valign, wrap, rotation);
+		}
+		else
+		{
+			var wShift = 0, hShift = 0;
+
+			h = Math.max(h, calcH); 
+			w = Math.max(w, calcW);
+			var hw = w/2, hh = h/2;
+			var pRotDegrees = parseInt(mxUtils.getValue(this.cellState.style, 'rotation', '0'));
+			var pRot = pRotDegrees * Math.PI / 180;
+
+			// The text block ends (right) or starts (left) at x and the paragraphs
+			// are aligned with align (see createTextRow) as in mxSvgCanvas2D
+			switch(align) 
+			{
+				case "right": 
+					if (pRotDegrees != 0) 
+					{
+						x -= hw * Math.cos(pRot);
+						y -= hw * Math.sin(pRot);
+					}
+					else 
+					{
+						wShift = hw;
+					}
+				break;
+				case "center":
+					//nothing
+				break;
+				case "left":
+					if (pRotDegrees != 0) 
+					{
+						x += hw * Math.cos(pRot);
+						y += hw * Math.sin(pRot);
+					}
+					else
+					{
+						wShift = -hw;
+					}
+				break;
+			}
+
+			switch(valign) 
+			{
+				case "top": 
+					if (pRotDegrees != 0) 
+					{
+						x += hh * Math.sin(pRot);
+						y += hh * Math.cos(pRot);
+					}
+					else
+					{
+						hShift = calcH/2;
+					}
+				break;
+				case "middle":
+					//nothing
+				break;
+				case "bottom": 
+					if (pRotDegrees != 0) 
+					{
+						x -= hh * Math.sin(pRot);
+						y -= hh * Math.cos(pRot);
+					}
+					else
+					{
+						hShift = -calcH/2;
+					}
+				break;
+			}
+
+			x = (x - geo.x + s.dx) * s.scale;
+			y = (geo.height - y + geo.y - s.dy) * s.scale;
+			var locPinX = hw + wShift;
+			var locPinY = hh + hShift;
+			rotation -= pRotDegrees;
+
+			if (this.textSubShapes != null && this.shapeText)
+			{
+				target = this.createElt("Shape");
+				this.textSubShapes.push(target);
+				target.appendChild(this.createCellElemScaled("PinX", x));
+				target.appendChild(this.createCellElemScaled("PinY", y));
+				target.appendChild(this.createCellElemScaled("Width", w));
+				target.appendChild(this.createCellElemScaled("Height", h));
+				target.appendChild(this.createCellElemScaled("LocPinX", locPinX));
+				target.appendChild(this.createCellElemScaled("LocPinY", locPinY));
+
+				if (rotation != 0)
+					target.appendChild(this.createCellElem("Angle", (360 - rotation) * Math.PI / 180));
+			}
+			else
+			{
+				this.shapeText = true;
+				target.appendChild(this.createCellElemScaled("TxtPinX", x));
+				target.appendChild(this.createCellElemScaled("TxtPinY", y));
+				target.appendChild(this.createCellElemScaled("TxtWidth", w));
+				target.appendChild(this.createCellElemScaled("TxtHeight", h));
+				target.appendChild(this.createCellElemScaled("TxtLocPinX", locPinX));
+				target.appendChild(this.createCellElemScaled("TxtLocPinY", locPinY));
+
+				if (rotation != 0)
+					target.appendChild(this.createCellElem("TxtAngle", (360 - rotation) * Math.PI / 180));
+			}
+		}
+		
+		target.appendChild(charSect);
+		target.appendChild(pSect);
+		target.appendChild(text);
+//		if (overflow != null)
+//		{
+//			elem.setAttribute('overflow', overflow);
+//		}
+//		
+//		if (clip != null)
+//		{
+//			elem.setAttribute('clip', (clip) ? '1' : '0');
+//		}
+//		
+//		if (dir != null)
+//		{
+//			elem.setAttribute('dir', dir);
+//		}
 	}
+};
+
+/**
+ * Function: addLabelCells
+ *
+ * Adds the text block of the label to the given shape. (x, y) is the anchor
+ * of the label in the coordinates of the canvas (see mxText.paint and
+ * mxCellRenderer.getLabelBounds), where mxSvgCanvas2D.text starts (left,
+ * top), centers (center, middle) or ends (right, bottom) the text, which it
+ * turns by rotation about the anchor. Visio sizes the block to its text with
+ * TEXTWIDTH (unless the label wraps) and TEXTHEIGHT (as draw2visio does):
+ * TxtLocPin keeps the side of the block that draw.io aligns with the anchor
+ * at TxtPin and VerticalAlign the text at that side of the block, so the
+ * label stays where draw.io paints it if Visio measures the text otherwise.
+ * tw and th are the width and the height of the text as the browser
+ * measures it (tw is the width of the block of a wrapped label).
+ */
+mxVsdxCanvas2D.prototype.addLabelCells = function(target, x, y, tw, th, align, valign, wrap, rotation)
+{
+	var s = this.state;
+	var geo = this.xmGeo;
+	var px = x + s.dx;
+	var py = y + s.dy;
+
+	// The shape turns about its center by its Angle, so the anchor is turned
+	// back into the frame of the shape and the text by the rest
+	if (this.shapeRotation != 0)
+	{
+		var rad = -this.shapeRotation * Math.PI / 180;
+		var pt = mxUtils.getRotatedPoint(new mxPoint(px, py), Math.cos(rad), Math.sin(rad),
+			new mxPoint(geo.x + geo.width / 2, geo.y + geo.height / 2));
+		px = pt.x;
+		py = pt.y;
+	}
+
+	var lx = (px - geo.x) * s.scale;
+	var ly = (geo.height - py + geo.y) * s.scale;
+	var angle = rotation - this.shapeRotation;
+	var fx = (align == mxConstants.ALIGN_LEFT) ? 0 : ((align == mxConstants.ALIGN_RIGHT) ? 1 : 0.5);
+	var fy = (valign == mxConstants.ALIGN_TOP) ? 1 : ((valign == mxConstants.ALIGN_BOTTOM) ? 0 : 0.5);
+
+	// Visio flips the text block with the shape (FlipX and FlipY of
+	// VsdxExport) without mirroring the text, so the label is flipped
+	// here to end up where draw.io paints it: one flip mirrors the
+	// angle, two flips cancel out (see createLabelSubShape in importer)
+	var flipX = this.isShapeFlipped("FlipX");
+	var flipY = this.isShapeFlipped("FlipY");
+
+	if (flipX)
+	{
+		lx = geo.width * s.scale - lx;
+		fx = 1 - fx;
+	}
+
+	if (flipY)
+	{
+		ly = geo.height * s.scale - ly;
+		fy = 1 - fy;
+	}
+
+	if (flipX != flipY)
+	{
+		angle = -angle;
+	}
+
+	// The label of an edge stays at the same place between its ends when
+	// Visio moves an end (the frame of an edge starts at its begin point), on
+	// an axis where its path stretches with the label in it (see
+	// VsdxExport.isStretchable): as a factor of a tiny span, a label far off
+	// it would move many times as far as the end, away from the bends it is
+	// on, which keep their values
+	var width = geo.width * s.scale, height = geo.height * s.scale;
+	var factor = VsdxExport.prototype.formatFactor;
+	var anchor = new mxPoint(px, py);
+	var stretchX = this.edgeFrame && VsdxExport.prototype.isStretchable(this.edgePoints, "x", anchor);
+	var stretchY = this.edgeFrame && VsdxExport.prototype.isStretchable(this.edgePoints, "y", anchor);
+
+	target.appendChild(this.createCellElemScaled("TxtPinX", lx,
+		(stretchX) ? "Width*" + factor(lx / width) : null));
+	target.appendChild(this.createCellElemScaled("TxtPinY", ly,
+		(stretchY) ? "Height*" + factor(ly / height) : null));
+	target.appendChild(this.createCellElemScaled("TxtWidth", tw, (wrap) ? null : "TEXTWIDTH(TheText)"));
+	target.appendChild(this.createCellElemScaled("TxtHeight", th, "TEXTHEIGHT(TheText,TxtWidth)"));
+	target.appendChild(this.createCellElemScaled("TxtLocPinX", tw * fx, "TxtWidth*" + fx));
+	target.appendChild(this.createCellElemScaled("TxtLocPinY", th * fy, "TxtHeight*" + fy));
+	target.appendChild(this.createCellElem("VerticalAlign", (valign == mxConstants.ALIGN_TOP) ? 0 :
+		((valign == mxConstants.ALIGN_BOTTOM) ? 2 : 1)));
+
+	angle = ((360 - angle) % 360 + 360) % 360;
+
+	if (Math.abs(angle) > 1e-9 && Math.abs(angle - 360) > 1e-9)
+	{
+		target.appendChild(this.createCellElem("TxtAngle", angle * Math.PI / 180));
+	}
+};
+
+/**
+ * Function: isShapeFlipped
+ * 
+ * Returns true if the current shape has the given flip cell (FlipX or FlipY)
+ * with the value 1.
+ */
+mxVsdxCanvas2D.prototype.isShapeFlipped = function(name)
+{
+	for (var node = this.shape.firstChild; node != null; node = node.nextSibling)
+	{
+		if (node.nodeName == "Cell" && node.getAttribute("N") == name)
+		{
+			return node.getAttribute("V") == "1";
+		}
+	}
+
+	return false;
 };
 
 /**
  * Function: rotate
  * 
- * Sets the rotation of the canvas. Note that rotation cannot be concatenated.
+ * Sets the rotation of the canvas. The first call in the paint of a shape
+ * (see <mxShape.updateTransform>) is the rotation of the shape, which is
+ * written as its Angle cell (FlipX and FlipY are written by VsdxExport).
+ * Visio can only turn and flip the whole shape, so the following calls (eg.
+ * tables, which paint in unrotated and unflipped coordinates) transform the
+ * points of the paths as in <mxSvgCanvas2D.rotate>. Text and images are not
+ * transformed.
  */
 mxVsdxCanvas2D.prototype.rotate = function(theta, flipH, flipV, cx, cy)
 {
-	// Vsdx has flipX/Y support separate from rotation
-	if (theta != 0)
-	{
-		var s = this.state;
-		cx += s.dx;
-		cy += s.dy;
-	
-		cx *= s.scale;
-		cy *= s.scale;
+	var s = this.state;
 
-		this.shape.appendChild(this.createCellElem("Angle", (360 - theta) * Math.PI / 180));
+	if (!s.shapeTransformed)
+	{
+		s.shapeTransformed = true;
+
+		//Vsdx has flipX/Y support separate from rotation
+		if (theta != 0)
+		{
+			cx += s.dx;
+			cy += s.dy;
 		
-		s.rotation = s.rotation + theta;
-		s.rotationCx = cx;
-		s.rotationCy = cy;
+			cx *= s.scale;
+			cy *= s.scale;
+
+			this.shape.appendChild(this.createCellElem("Angle", (360 - theta) * Math.PI / 180));
+			
+			s.rotation = s.rotation + theta;
+			s.rotationCx = cx;
+			s.rotationCy = cy;
+		}
+	}
+	else if (theta != 0 || flipH || flipV)
+	{
+		cx = (cx + s.dx) * s.scale;
+		cy = (cy + s.dy) * s.scale;
+		var m = (s.localTransform != null) ? s.localTransform : [1, 0, 0, 1, 0, 0];
+
+		// Appends the matrix [a, b, c, d, e, f] to m, so that it applies first
+		var concat = function(a, b, c, d, e, f)
+		{
+			m = [m[0] * a + m[2] * b, m[1] * a + m[3] * b,
+				m[0] * c + m[2] * d, m[1] * c + m[3] * d,
+				m[0] * e + m[2] * f + m[4], m[1] * e + m[3] * f + m[5]];
+		};
+
+		if (flipH && flipV)
+		{
+			theta += 180;
+		}
+		else if (flipH != flipV)
+		{
+			concat((flipH) ? -1 : 1, 0, 0, (flipV) ? -1 : 1,
+				(flipH) ? 2 * cx : 0, (flipV) ? 2 * cy : 0);
+		}
+
+		if (flipH ? !flipV : flipV)
+		{
+			theta *= -1;
+		}
+
+		if (theta != 0)
+		{
+			var rad = theta * Math.PI / 180;
+			var cos = Math.cos(rad);
+			var sin = Math.sin(rad);
+			concat(cos, sin, -sin, cos, cx - cx * cos + cy * sin,
+				cy - cx * sin - cy * cos);
+		}
+
+		s.localTransform = m;
 	}
 };
 
 /**
- * Helper to apply NoFill/NoLine to all pending Geometry sections in the current path
- * and append them to the shape.
+ * Function: transformPoint
+ * 
+ * Returns the given point with the transform of the rotate calls after the
+ * rotation of the shape (see <rotate>).
  */
-mxVsdxCanvas2D.prototype.finishPendingGeos = function(noFill, noLine)
+mxVsdxCanvas2D.prototype.transformPoint = function(x, y)
 {
-	var sections = (this.pendingGeoSecs != null && this.pendingGeoSecs.length > 0) ?
-		this.pendingGeoSecs : (this.geoSec != null ? [this.geoSec] : []);
+	var s = this.state;
+	var m = s.localTransform;
 
-	for (var i = 0; i < sections.length; i++)
+	if (m != null)
 	{
-		var sec = sections[i];
-		if (sec.childNodes.length > 0)
-		{
-			sec.appendChild(this.createCellElem("NoFill", noFill));
-			sec.appendChild(this.createCellElem("NoLine", noLine));
-			if (sec.parentNode == null)
-			{
-				this.shape.appendChild(sec);
-			}
-		}
+		var px = (x + s.dx) * s.scale;
+		var py = (y + s.dy) * s.scale;
+		x = (m[0] * px + m[2] * py + m[4]) / s.scale - s.dx;
+		y = (m[1] * px + m[3] * py + m[5]) / s.scale - s.dy;
 	}
 
-	this.pendingGeoSecs = [];
+	return new mxPoint(x, y);
 };
+
 
 /**
  * Function: stroke
@@ -1503,8 +1753,10 @@ mxVsdxCanvas2D.prototype.finishPendingGeos = function(noFill, noLine)
  */
 mxVsdxCanvas2D.prototype.stroke = function()
 {
-	var noLine = (this.state != null && (this.state.strokeColor === null || this.state.strokeColor === "none")) ? "1" : "0";
-	this.finishPendingGeos("1", noLine);
+	this.geoSec.appendChild(this.createCellElem("NoFill", "1"));
+	this.geoSec.appendChild(this.createCellElem("NoLine", "0"));
+	this.paintPathGeoSecs("1", "0");
+	this.setGeoSecsPainted(false, true);
 };
 
 /**
@@ -1514,8 +1766,10 @@ mxVsdxCanvas2D.prototype.stroke = function()
  */
 mxVsdxCanvas2D.prototype.fill = function()
 {
-	var noFill = (this.state != null && (this.state.fillColor === null || this.state.fillColor === "none")) ? "1" : "0";
-	this.finishPendingGeos(noFill, "1");
+	this.geoSec.appendChild(this.createCellElem("NoFill", "0"));
+	this.geoSec.appendChild(this.createCellElem("NoLine", "1"));
+	this.paintPathGeoSecs("0", "1");
+	this.setGeoSecsPainted(true, false);
 };
 
 /**
@@ -1525,7 +1779,489 @@ mxVsdxCanvas2D.prototype.fill = function()
  */
 mxVsdxCanvas2D.prototype.fillAndStroke = function()
 {
-	var noFill = (this.state != null && (this.state.fillColor === null || this.state.fillColor === "none")) ? "1" : "0";
-	var noLine = (this.state != null && (this.state.strokeColor === null || this.state.strokeColor === "none")) ? "1" : "0";
-	this.finishPendingGeos(noFill, noLine);
+	this.geoSec.appendChild(this.createCellElem("NoFill", "0"));
+	this.geoSec.appendChild(this.createCellElem("NoLine", "0"));
+	this.paintPathGeoSecs("0", "0");
+	this.setGeoSecsPainted(true, true);
 };
+
+/**
+ * Function: paintPathGeoSecs
+ *
+ * Gives the NoFill and NoLine of the current section to the other sections
+ * of the current path (each moveTo after the first starts one), which would
+ * otherwise be filled and stroked as Visio's default (draw2visio).
+ */
+mxVsdxCanvas2D.prototype.paintPathGeoSecs = function(noFill, noLine)
+{
+	if (this.pathGeoSecs != null)
+	{
+		for (var i = 0; i < this.pathGeoSecs.length; i++)
+		{
+			var geoSec = this.pathGeoSecs[i];
+			var painted = false;
+
+			for (var node = geoSec.firstChild; node != null && !painted; node = node.nextSibling)
+			{
+				painted = node.nodeName == "Cell" && node.getAttribute("N") == "NoFill";
+			}
+
+			if (geoSec != this.geoSec && !painted)
+			{
+				geoSec.appendChild(this.createCellElem("NoFill", noFill));
+				geoSec.appendChild(this.createCellElem("NoLine", noLine));
+			}
+		}
+	}
+};
+
+/**
+ * Function: setGeoSecsPainted
+ * 
+ * Marks the geometry sections of the current path as painted (see
+ * <hideUnpaintedGeoSecs>) and keeps the fill and stroke of the canvas
+ * they were painted with (see <applyGeoSecPaints>).
+ */
+mxVsdxCanvas2D.prototype.setGeoSecsPainted = function(fill, stroke)
+{
+	if (this.unpaintedGeoSecs != null)
+	{
+		this.unpaintedGeoSecs = [];
+	}
+
+	if (this.pathGeoSecs != null && this.geoSecPaints != null)
+	{
+		var s = this.state;
+		var fillPaint = null;
+		var strokePaint = null;
+
+		if (fill)
+		{
+			var gradient = this.getPaintColor(s.gradientColor);
+			var alpha = Number(s.alpha) * Number(s.fillAlpha);
+			fillPaint = {color: this.getPaintColor(s.fillColor), gradient: gradient,
+				direction: s.gradientDirection, shadow: s.shadow == true,
+				alpha: (gradient != null) ? alpha * Number(s.gradientFillAlpha) : alpha,
+				alpha2: (gradient != null) ? alpha * Number(s.gradientAlpha) : null};
+		}
+
+		if (stroke)
+		{
+			strokePaint = {color: this.getPaintColor(s.strokeColor),
+				width: Number(s.strokeWidth), dashed: s.dashed == true,
+				shadow: s.shadow == true, alpha: Number(s.alpha) * Number(s.strokeAlpha)};
+		}
+
+		for (var i = 0; i < this.pathGeoSecs.length; i++)
+		{
+			var ix = parseInt(this.pathGeoSecs[i].getAttribute("IX"));
+			var paint = this.geoSecPaints[ix];
+
+			if (paint == null)
+			{
+				paint = {};
+				this.geoSecPaints[ix] = paint;
+			}
+
+			if (fill)
+			{
+				paint.fill = fillPaint;
+			}
+
+			if (stroke)
+			{
+				paint.stroke = strokePaint;
+			}
+		}
+	}
+};
+
+/**
+ * Function: addTextSubShapes
+ * 
+ * Adds the text blocks after the first one of the current shape as shapes
+ * without geometry, whose box is the text block (see text), to the group of
+ * the shape (see applyGeoSecPaints), after the geometry. Shapes that are no
+ * group (eg. with an image) get all text blocks as before.
+ */
+mxVsdxCanvas2D.prototype.addTextSubShapes = function()
+{
+	if (this.textSubShapes == null || this.textSubShapes.length == 0)
+	{
+		return;
+	}
+
+	var shapes = null;
+
+	if (this.shapeImg == null && this.shapeType == "Group")
+	{
+		for (var node = this.shape.lastChild; node != null; node = node.previousSibling)
+		{
+			if (node.nodeName == "Shapes")
+			{
+				shapes = node;
+				break;
+			}
+		}
+	}
+
+	for (var i = 0; i < this.textSubShapes.length; i++)
+	{
+		var sub = this.textSubShapes[i];
+
+		if (shapes == null)
+		{
+			// Frame cells of the text block as text block cells (TxtPinX etc.)
+			while (sub.firstChild != null)
+			{
+				var node = sub.firstChild;
+
+				if (node.nodeName == "Cell")
+				{
+					node.setAttribute("N", "Txt" + node.getAttribute("N"));
+				}
+
+				this.shape.appendChild(node);
+			}
+		}
+		else
+		{
+			var subId = this.createShapeId();
+			sub.setAttribute("ID", subId);
+			sub.setAttribute("NameU", "Shape" + subId);
+			sub.setAttribute("Type", "Shape");
+			sub.setAttribute("LineStyle", "0");
+			sub.setAttribute("FillStyle", "0");
+			sub.setAttribute("TextStyle", "0");
+
+			// After the frame cells written in text
+			var first = sub.firstChild;
+
+			while (first != null && first.nodeName == "Cell")
+			{
+				first = first.nextSibling;
+			}
+
+			var layer = this.getShapeCell("LayerMember");
+
+			if (layer != null)
+			{
+				sub.insertBefore(this.createCellElem("LayerMember", layer), first);
+			}
+
+			sub.insertBefore(this.createCellElem("FillPattern", 0), first);
+			sub.insertBefore(this.createCellElem("LinePattern", 0), first);
+			shapes.appendChild(sub);
+		}
+	}
+
+	this.textSubShapes = [];
+};
+
+/**
+ * Function: getPaintColor
+ * 
+ * Returns the given color as a lowercase hex color, as VsdxExport writes it,
+ * or null for none.
+ */
+mxVsdxCanvas2D.prototype.getPaintColor = function(color)
+{
+	if (color == null || color == mxConstants.NONE)
+	{
+		return null;
+	}
+
+	if (mxUtils.isLightDarkColor(color))
+	{
+		color = mxUtils.parseLightDarkColor(color).light;
+	}
+
+	color = mxUtils.rgba2hex(color);
+
+	return (color != null && color != mxConstants.NONE) ?
+		String(color).toLowerCase() : null;
+};
+
+/**
+ * Function: getShapePaint
+ * 
+ * Returns the fill and stroke that the shape of the current cell configures
+ * the canvas with (see <mxShape.configureCanvas>).
+ */
+mxVsdxCanvas2D.prototype.getShapePaint = function(shape)
+{
+	var opacity = Number(shape.opacity) / 100;
+	var fill = this.getPaintColor(shape.fill);
+	var gradient = (fill != null) ? this.getPaintColor(shape.gradient) : null;
+	var stroke = this.getPaintColor(shape.stroke);
+
+	return {fill: (fill != null) ? {color: fill, gradient: gradient,
+			alpha: opacity * Number(shape.fillOpacity) / 100,
+			alpha2: (gradient != null) ? opacity * Number(shape.fillOpacity) / 100 : null} : null,
+		stroke: (stroke != null) ? {color: stroke,
+			alpha: opacity * Number(shape.strokeOpacity) / 100} : null};
+};
+
+/**
+ * Function: getShapeCell
+ * 
+ * Returns the value of the last cell with the given name of the current
+ * shape or null.
+ */
+mxVsdxCanvas2D.prototype.getShapeCell = function(name)
+{
+	var value = null;
+
+	for (var node = this.shape.firstChild; node != null; node = node.nextSibling)
+	{
+		if (node.nodeName == "Cell" && node.getAttribute("N") == name)
+		{
+			value = node.getAttribute("V");
+		}
+	}
+
+	return value;
+};
+
+/**
+ * Function: setGeoSecPaint
+ * 
+ * Sets NoFill and NoLine of the given geometry section.
+ */
+mxVsdxCanvas2D.prototype.setGeoSecPaint = function(geoSec, fill, stroke)
+{
+	var node = geoSec.firstChild;
+
+	while (node != null)
+	{
+		var next = node.nextSibling;
+
+		if (node.nodeName == "Cell" && (node.getAttribute("N") == "NoFill" ||
+			node.getAttribute("N") == "NoLine"))
+		{
+			geoSec.removeChild(node);
+		}
+
+		node = next;
+	}
+
+	geoSec.appendChild(this.createCellElem("NoFill", (fill) ? "0" : "1"));
+	geoSec.appendChild(this.createCellElem("NoLine", (stroke) ? "0" : "1"));
+};
+
+/**
+ * Function: isSamePaint
+ * 
+ * Returns true if the given fills or strokes look the same. If all is true
+ * then the width and dashes of strokes are also compared.
+ */
+mxVsdxCanvas2D.prototype.isSamePaint = function(p1, p2, all)
+{
+	return p1 != null && p2 != null && p1.color == p2.color &&
+		(p1.gradient || null) == (p2.gradient || null) &&
+		Math.abs(p1.alpha - p2.alpha) < 0.005 && (p1.gradient == null ||
+		Math.abs(p1.alpha2 - p2.alpha2) < 0.005) && (!all ||
+		(p1.shadow == p2.shadow && (p1.gradient == null || p1.direction == p2.direction) &&
+		(p1.width == null || (p1.width == p2.width && p1.dashed == p2.dashed))));
+};
+
+/**
+ * Function: applyGeoSecPaints
+ * 
+ * Visio paints all geometry sections of a shape with the fill and line of the
+ * shape, which VsdxExport writes from the style. Shapes and stencils can
+ * paint parts with other colors (eg. fillcolor, strokecolor and alpha of
+ * stencils, the glass effect, the shading of cubes, swimlaneFillColor or the
+ * cells of collapsed tables), so these shapes are turned into a group with a
+ * shape for each run of geometry sections that are painted the same, in the
+ * order of painting. Paths that are filled or stroked without a color are not
+ * painted. If force is true then the shape is turned into a group in any case
+ * (eg. for text sub-shapes, which Visio would paint behind the geometry of the
+ * group).
+ */
+mxVsdxCanvas2D.prototype.applyGeoSecPaints = function(force)
+{
+	var shape = (this.cellState != null) ? this.cellState.shape : null;
+
+	// Shapes with an image are Foreign shapes (see addForeignData), which have no
+	// members, and image shapes paint their background and border without fill
+	// and stroke (see mxImageShape.apply)
+	if (this.geoSecPaints == null || this.shapeType != "Shape" ||
+		this.shapeImg != null || shape == null)
+	{
+		return;
+	}
+
+	var ref = this.getShapePaint(shape);
+
+	var secs = [];
+	var paints = [];
+	var split = false;
+
+	for (var node = this.shape.firstChild; node != null; node = node.nextSibling)
+	{
+		if (node.nodeName == "Section" && node.getAttribute("N") == "Geometry")
+		{
+			var paint = this.geoSecPaints[parseInt(node.getAttribute("IX"))] || {};
+			var f = (paint.fill != null && paint.fill.color != null) ? paint.fill : null;
+			var st = (paint.stroke != null && paint.stroke.color != null) ? paint.stroke : null;
+
+			// Fills and strokes without a color
+			if ((paint.fill != null && f == null && ref.fill != null) ||
+				(paint.stroke != null && st == null && ref.stroke != null))
+			{
+				this.setGeoSecPaint(node, f != null, st != null);
+			}
+
+			split = split || (f != null && !this.isSamePaint(f, ref.fill)) ||
+				(st != null && !this.isSamePaint(st, ref.stroke));
+			secs.push(node);
+			paints.push({fill: f, stroke: st});
+		}
+	}
+
+	if (split || force)
+	{
+		var runs = [];
+		var run = null;
+
+		for (var i = 0; i < secs.length; i++)
+		{
+			var p = paints[i];
+
+			if (secs[i].getElementsByTagName("Row").length == 0)
+			{
+				this.shape.removeChild(secs[i]);
+				continue;
+			}
+
+			if (run == null || (p.fill != null && run.fill != null &&
+				!this.isSamePaint(p.fill, run.fill, true)) ||
+				(p.stroke != null && run.stroke != null &&
+				!this.isSamePaint(p.stroke, run.stroke, true)))
+			{
+				run = {fill: null, stroke: null, secs: []};
+				runs.push(run);
+			}
+
+			run.fill = run.fill || p.fill;
+			run.stroke = run.stroke || p.stroke;
+			run.shadow = run.shadow || (p.fill != null && p.fill.shadow) ||
+				(p.stroke != null && p.stroke.shadow);
+			run.secs.push(secs[i]);
+			this.setGeoSecPaint(secs[i], p.fill != null, p.stroke != null);
+		}
+
+		var shapes = this.createElt("Shapes");
+		var dash = this.getShapeCell("LinePattern");
+		var weight = this.getShapeCell("LineWeight");
+		var strokeWidth = Number(shape.strokewidth);
+
+		for (var i = 0; i < runs.length; i++)
+		{
+			var sub = this.createElt("Shape");
+			var subId = this.createShapeId();
+			sub.setAttribute("ID", subId);
+			sub.setAttribute("NameU", "Shape" + subId);
+			sub.setAttribute("Type", "Shape");
+			sub.setAttribute("LineStyle", "0");
+			sub.setAttribute("FillStyle", "0");
+			sub.setAttribute("TextStyle", "0");
+
+			sub.appendChild(this.createCellElem("PinX", this.getShapeCell("LocPinX")));
+			sub.appendChild(this.createCellElem("PinY", this.getShapeCell("LocPinY")));
+
+			for (var node = this.shape.firstChild; node != null; node = node.nextSibling)
+			{
+				var name = (node.nodeName == "Cell") ? node.getAttribute("N") : null;
+
+				// Only parts painted with a shadow have a shadow
+				if (name == "Width" || name == "Height" || name == "LocPinX" ||
+					name == "LocPinY" || name == "LayerMember" || name == "Rounding" ||
+					(runs[i].shadow && name != null && (name.substring(0, 4) == "Shdw" ||
+					name.substring(0, 9) == "ShapeShdw")))
+				{
+					sub.appendChild(node.cloneNode(true));
+				}
+			}
+
+			var f = runs[i].fill;
+
+			if (f != null)
+			{
+				sub.appendChild(this.createCellElem("FillForegnd", f.color));
+
+				if (f.gradient != null)
+				{
+					sub.appendChild(this.createCellElem("FillBkgnd", f.gradient));
+					sub.appendChild(this.createCellElem("FillPattern",
+						(f.direction == mxConstants.DIRECTION_EAST) ? 25 :
+						((f.direction == mxConstants.DIRECTION_WEST) ? 27 :
+						((f.direction == mxConstants.DIRECTION_NORTH) ? 30 : 28))));
+				}
+				else
+				{
+					sub.appendChild(this.createCellElem("FillPattern", 1));
+				}
+
+				if (f.alpha < 1)
+				{
+					sub.appendChild(this.createCellElem("FillForegndTrans", 1 - f.alpha));
+				}
+
+				if (f.gradient != null && f.alpha2 < 1)
+				{
+					sub.appendChild(this.createCellElem("FillBkgndTrans", 1 - f.alpha2));
+				}
+			}
+			else
+			{
+				sub.appendChild(this.createCellElem("FillPattern", 0));
+			}
+
+			var st = runs[i].stroke;
+
+			if (st != null)
+			{
+				sub.appendChild(this.createCellElem("LineColor", st.color));
+
+				// Same line weight as the shape for its stroke width (Visio's default if none)
+				if (!isNaN(st.width) && Math.abs(st.width - strokeWidth) > 0.001)
+				{
+					sub.appendChild(this.createCellElemScaled("LineWeight", st.width));
+				}
+				else if (weight != null)
+				{
+					sub.appendChild(this.createCellElem("LineWeight", weight));
+				}
+
+				if (st.dashed)
+				{
+					sub.appendChild(this.createCellElem("LinePattern",
+						(dash != null && dash != "0") ? dash : 9));
+				}
+
+				if (st.alpha < 1)
+				{
+					sub.appendChild(this.createCellElem("LineColorTrans", 1 - st.alpha));
+				}
+			}
+			else
+			{
+				sub.appendChild(this.createCellElem("LinePattern", 0));
+			}
+
+			for (var j = 0; j < runs[i].secs.length; j++)
+			{
+				runs[i].secs[j].setAttribute("IX", j);
+				sub.appendChild(runs[i].secs[j]);
+			}
+
+			shapes.appendChild(sub);
+		}
+
+		this.shape.appendChild(shapes);
+		this.shapeType = "Group";
+	}
+};
+

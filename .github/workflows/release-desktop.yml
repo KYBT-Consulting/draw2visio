@@ -57,11 +57,6 @@ jobs:
         with:
           node-version: 24
 
-      - name: Build plugin and run test suite
-        run: |
-          node scripts/build-plugin.js
-          node test/test-exporter.js
-
       - name: Check latest jgraph/drawio-desktop release
         id: check
         env:
@@ -99,6 +94,18 @@ jobs:
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # The exporter tests run in the real draw.io editor (headless Chrome)
+      # of the version that is built, only when something is built
+      - name: Fetch the draw.io webapp (${{ steps.check.outputs.drawio_tag }})
+        if: steps.check.outputs.should_build == 'true'
+        run: scripts/fetch-drawio-webapp.sh "${{ steps.check.outputs.drawio_tag }}"
+
+      - name: Build plugin and run test suite
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          node scripts/build-plugin.js
+          node test/test-exporter.js
+
   build-desktop:
     name: Build draw.io Desktop (${{ matrix.platform }})
     needs: check-version
@@ -131,11 +138,10 @@ jobs:
         with:
           node-version: 24
 
-      - name: Build & verify VSDX exporter plugin
+      # Tested in check-version
+      - name: Build VSDX exporter plugin
         working-directory: draw2visio
-        run: |
-          node scripts/build-plugin.js
-          node test/test-exporter.js
+        run: node scripts/build-plugin.js
 
       - name: Clone jgraph/drawio-desktop (${{ needs.check-version.outputs.drawio_tag }})
         run: |
