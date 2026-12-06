@@ -251,7 +251,9 @@ const commitId = (() =>
 {
 	try
 	{
-		return require('child_process').execSync('git rev-parse --short HEAD',
+		// The last commit that changed the exporter, so that the output does not
+		// change with commits elsewhere
+		return require('child_process').execSync('git log -1 --format=%h -- src',
 			{ cwd: path.join(__dirname, '..'), stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
 	}
 	catch (e)
