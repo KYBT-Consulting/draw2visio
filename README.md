@@ -31,7 +31,9 @@ This repository preserves the original source code and fixes the major quality a
 
 Since December 2026 `src/` is based on the newer version of draw.io's VSDX exporter that the [VS Code Draw.io Integration](https://github.com/hediet/vscode-drawio) bundles ([hediet/vscode-drawio#573](https://github.com/hediet/vscode-drawio/pull/573)), in which the fixes below are rewritten. That version also writes shapes in draw.io's paint order, leaves out hidden layers correctly, keeps shape IDs below 2^32, and writes curved connectors as Visio curves (the connector on a curved edge with bends no longer stops short of its target). On top of it, draw2visio restores four fixes the test suite found missing: strikethrough, superscript and subscript; no empty line after the last paragraph; `NoFill`/`NoLine` on every subpath of a path; and labels that do not wrap being as wide as their text, also past the shape (labels below icons).
 
-## Bugs Fixed in This Version
+## Bugs Fixed Over the Original Exporter
+
+These are the bugs of draw.io's original `(beta)` exporter that draw2visio fixed. The current source fixes them too, in places differently from the first draw2visio release (noted below); [`test/test-exporter.js`](./test/test-exporter.js) checks the results.
 
 1. **Single-Page Export Corruption (`pageNaN.xml.rels`)**:
    - In `exportCurrentDiagrams(currentPageOnly)`, exporting a single page from a multi-page diagram referenced an uninitialized loop variable `i` (`i + 1 === NaN`), writing `visio/pages/_rels/pageNaN.xml.rels` and declaring non-existent pages in `[Content_Types].xml`.
@@ -40,25 +42,26 @@ Since December 2026 `src/` is based on the newer version of draw.io's VSDX expor
 2. **1D Dynamic Connector Detachment & Group Edge Offset**:
    - `createEdge` previously wrote static values for `PinX`, `PinY`, `Width`, `Height`, `LocPinX`, and `LocPinY` without their Master 4 `GUARD(...)` formulas, causing connectors to freeze and detach whenever connected shapes were moved in Visio.
    - Edges inside groups/swimlanes mixed page-level `state.cellBounds` for `PinX`/`PinY` with group-local coordinates for `BeginX`/`BeginY`.
-   - Connectors now preserve `GUARD((BeginX+EndX)/2)` / `GUARD(EndX-BeginX)` formulas, express geometry rows in the 1D connector coordinate frame with proportional `Width*...` / `Height*...` formulas, and support `curved=1` edges.
+   - Connectors now preserve `GUARD((BeginX+EndX)/2)` / `GUARD(EndX-BeginX)` formulas, express geometry rows in the 1D connector coordinate frame with proportional `Width*...` / `Height*...` formulas where the span allows it, and write `curved=1` and `bezier=1` edges as Visio curves.
 
 3. **Connection Points (`exitX`/`exitY`, `entryX`/`entryY`) & Group Connections**:
-   - Explicit anchor points on edges now generate `<Section N="Connection">` rows on target shapes and bind `BeginX`/`EndX` and `<Connect>` elements to `Connections.X{n}` instead of snapping to the center of the shape.
+   - Explicit anchor points on edges now generate `<Section N="Connection">` rows on the shapes (only for the points that edges use) and glue `BeginX`/`EndX` (`PAR(PNT(...))`) and the `<Connect>` elements to them instead of snapping to the center of the shape. Ends without anchor points get dynamic glue.
    - Group outer `<Shape>` elements now retain the primary cell VSDX ID so edges connected to a group bind to the group rather than a colliding `id + "10000"` string.
 
 4. **Rich HTML Text, Character Bitmasks, Line Spacing (`SpLine`) & Whitespace**:
    - Fixed Character `Style` bitmask bug where bold used `0x11` (17) instead of `0x01` (1) and italic used `0x02` (34) instead of `0x02` (2), and added `<Cell N="Strikethru" V="1"/>` and `<Cell N="Pos" V="1|2"/>` (superscript/subscript).
-   - Fixed commented-out `<pp IX="..."/>` and `pIndex++` in `mxVsdxCanvas2D.prototype.text`, deduplicated consecutive paragraph rows with identical `(HorzAlign, Bullet)`, and explicitly emitted `<Cell N="SpLine" V="-1.2"/>` on every `<Row>` in `<Section N="Paragraph">` (preventing Visio from defaulting `Row IX >= 1` to `SpLine="0"` and rendering lines on top of each other).
-   - Replaced fragile `this.cellState.text.node.getElementsByTagName('div')[1]` + `window.getComputedStyle` logic (which failed on unrendered pages and failed to detect `font-weight: 700` as bold) with a direct HTML/CSS tree parser.
+   - Fixed commented-out `<pp IX="..."/>` and `pIndex++` in `mxVsdxCanvas2D.prototype.text`, and explicitly emitted `<Cell N="SpLine" V="-1.2"/>` on every `<Row>` in `<Section N="Paragraph">` (preventing Visio from defaulting `Row IX >= 1` to `SpLine="0"` and rendering lines on top of each other).
+   - Bold is detected from numeric font weights (`font-weight: 700`), as Chrome reports them. (The first release parsed the label HTML itself; the current source reads the styles of the label as draw.io renders it.)
+   - No newline after the last paragraph, which Visio showed as an empty line.
    - Added missing `xml:space="preserve"` on `<PageContents>` so Visio does not strip spaces between adjacent `<cp/>` text runs.
 
 5. **Text Alignment, Vertical Alignment & Auto-Growing Displaced/Edge Labels**:
    - Added `<Cell N="VerticalAlign" V="0|1|2"/>` on shapes (previously omitted, forcing all labels to vertically center).
    - Fixed `TxtPinX`, `TxtPinY`, `TxtLocPinX`, and `TxtLocPinY` calculation across `left`/`center`/`right` and `top`/`middle`/`bottom` alignments, rotated shapes, `direction=north|south|west` shapes, external labels (`labelPosition` / `verticalLabelPosition`), and 1D edge labels.
-   - Added `Width*` / `Height*` formulas on `TxtPinX` and `TxtPinY` plus auto-expanding `TEXTWIDTH(TheText)` / `TEXTHEIGHT(TheText,TxtWidth)` formulas on `TxtWidth` and `TxtHeight` and zeroed margins on displaced and edge labels so labels never wrap over themselves or get stuffed inside small icon shapes on Visio/draw.io round-trip.
+   - Added `Width*` / `Height*` formulas on `TxtPinX` and `TxtPinY` of edge labels, so they follow their connectors, plus auto-expanding `TEXTWIDTH(TheText)` (labels that do not wrap) and `TEXTHEIGHT(TheText,TxtWidth)` formulas on `TxtWidth` and `TxtHeight`, whose values are the size of the text, also past the shape, so labels below small icons are not squeezed to the width of the icon.
 
 6. **Label Background Color (`TextBkgnd`)**:
-   - Fixed `//TODO for some reason, visio doesn't show the label (text) background color!` by writing the required `F="RGB(r,g,b)"` formula and `TextBkgndTrans=0` on `TextBkgnd` (without `RGB(...)`, Visio treats `TextBkgnd` as a 1-based palette index).
+   - Fixed `//TODO for some reason, visio doesn't show the label (text) background color!` by writing an `RGB(r,g,b)` formula on `TextBkgnd` (without `RGB(...)`, Visio treats `TextBkgnd` as a 1-based palette index).
 
 7. **Multi-Subpath Geometry & Proportional Rectangles**:
    - Shapes calling `moveTo` multiple times before `stroke()` / `fill()` / `fillAndStroke()` previously left earlier `<Section N="Geometry">` elements without `NoFill` and `NoLine` cells, causing open line subpaths to be filled in Visio. All pending geometry sections in a draw operation now receive `NoFill` and `NoLine`.
