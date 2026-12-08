@@ -1,7 +1,9 @@
 name: Build & Release draw.io Desktop with Visio (VSDX) Export
 
 on:
-  # Check daily at 06:00 UTC for new upstream jgraph/drawio-desktop releases
+  # Check daily at 06:00 UTC for new upstream jgraph/drawio releases. draw.io
+  # Desktop releases lag behind and skip some of them, so the newest draw.io
+  # web app is built in the newest draw.io Desktop release that is not newer.
   schedule:
     - cron: '0 6 * * *'
 
@@ -21,9 +23,14 @@ on:
   workflow_dispatch:
     inputs:
       drawio_version:
-        description: 'Upstream jgraph/drawio-desktop tag (e.g. v32.5.5, or "latest")'
+        description: 'Upstream jgraph/drawio tag (e.g. v32.8.2, or "latest")'
         required: false
         default: 'latest'
+        type: string
+      desktop_version:
+        description: 'jgraph/drawio-desktop tag to build it in (e.g. v32.8.0, or "auto" for the newest one not newer than the draw.io tag)'
+        required: false
+        default: 'auto'
         type: string
       force_rebuild:
         description: 'Rebuild and overwrite release assets even if tag already exists'
@@ -48,6 +55,7 @@ jobs:
       should_build: ${{ steps.check.outputs.should_build }}
       drawio_tag: ${{ steps.check.outputs.drawio_tag }}
       drawio_version: ${{ steps.check.outputs.drawio_version }}
+      desktop_tag: ${{ steps.check.outputs.desktop_tag }}
     steps:
       - name: Checkout draw2visio
         uses: actions/checkout@v7
@@ -57,24 +65,49 @@ jobs:
         with:
           node-version: 24
 
-      - name: Check latest jgraph/drawio-desktop release
+      - name: Check latest jgraph/drawio release
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ github.event.inputs.drawio_version }}
+          INPUT_DESKTOP: ${{ github.event.inputs.desktop_version }}
           FORCE_REBUILD: ${{ github.event.inputs.force_rebuild }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          # Release tags (vX.Y.Z only), newest first
+          tags() {
+            git ls-remote --tags --refs "https://github.com/jgraph/$1.git" 'v*' |
+              sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -rV
+          }
+
           if [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "latest" ]; then
             TAG="$INPUT_VERSION"
           else
-            TAG=$(gh api repos/jgraph/drawio-desktop/releases/latest --jq '.tag_name')
+            TAG=$(tags drawio | head -n 1)
+          fi
+
+          # The draw.io Desktop shell (Electron main process and packaging) to
+          # build it in: the newest release that is not newer than the web app,
+          # whose code it must not be ahead of
+          if [ -n "$INPUT_DESKTOP" ] && [ "$INPUT_DESKTOP" != "auto" ]; then
+            DESKTOP_TAG="$INPUT_DESKTOP"
+          else
+            DESKTOP_TAG=$(tags drawio-desktop | while read -r t; do
+              if [ "$(printf '%s\n%s\n' "$t" "$TAG" | sort -V | tail -n 1)" = "$TAG" ]; then
+                echo "$t"; break
+              fi
+            done)
+          fi
+          if [ -z "$TAG" ] || [ -z "$DESKTOP_TAG" ]; then
+            echo "::error::Could not determine the draw.io tag ($TAG) or the draw.io Desktop tag ($DESKTOP_TAG)"
+            exit 1
           fi
 
           VERSION="${TAG#v}"
-          echo "Upstream draw.io Desktop tag: $TAG (version: $VERSION)"
+          echo "Upstream draw.io tag: $TAG (version: $VERSION), built in draw.io Desktop $DESKTOP_TAG"
           echo "drawio_tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "drawio_version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "desktop_tag=$DESKTOP_TAG" >> "$GITHUB_OUTPUT"
 
           # Check if our repo already has a release for this tag
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
@@ -143,11 +176,17 @@ jobs:
         working-directory: draw2visio
         run: node scripts/build-plugin.js
 
-      - name: Clone jgraph/drawio-desktop (${{ needs.check-version.outputs.drawio_tag }})
+      # The drawio submodule (the web app) is replaced with the draw.io tag,
+      # which can be newer than the one the Desktop release pins.
+      # npm run sync takes the app version from drawio/VERSION.
+      - name: Clone jgraph/drawio-desktop (${{ needs.check-version.outputs.desktop_tag }}) with jgraph/drawio (${{ needs.check-version.outputs.drawio_tag }})
         run: |
-          git clone --branch "${{ needs.check-version.outputs.drawio_tag }}" \
-            --depth 1 --recurse-submodules --shallow-submodules \
+          git clone --branch "${{ needs.check-version.outputs.desktop_tag }}" --depth 1 \
             https://github.com/jgraph/drawio-desktop.git drawio-desktop
+          rm -rf drawio-desktop/drawio
+          git -c advice.detachedHead=false clone --branch "${{ needs.check-version.outputs.drawio_tag }}" --depth 1 \
+            https://github.com/jgraph/drawio.git drawio-desktop/drawio
+          echo "draw.io web app version: $(cat drawio-desktop/drawio/VERSION)"
 
       - name: Inject VSDX exporter into draw.io webapp before packaging
         run: |
@@ -218,6 +257,33 @@ jobs:
             npx electron-builder --config electron-builder-linux-mac.json --publish never
           fi
 
+      # The web app may be newer than the Desktop release it is built in:
+      # check that the packaged app starts and loads it without script errors
+      - name: Smoke-test the packaged app (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get install -y xvfb
+          APP=$(find drawio-desktop/dist/linux-unpacked -maxdepth 1 -type f -name drawio | head -n 1)
+          if [ -z "$APP" ]; then
+            echo "::error::No drawio executable in drawio-desktop/dist/linux-unpacked"
+            exit 1
+          fi
+          set +e
+          xvfb-run -a timeout 45 "$APP" --no-sandbox --disable-gpu --enable-logging=stderr > smoke.log 2>&1
+          STATUS=$?
+          set -e
+          cat smoke.log
+          # timeout ends a running app with 124; any other status means it exited or crashed
+          if [ "$STATUS" != 124 ]; then
+            echo "::error::draw.io Desktop exited with status $STATUS during the smoke test"
+            exit 1
+          fi
+          if grep -E 'CONSOLE.*(Uncaught|is not a function|is not defined)' smoke.log; then
+            echo "::error::Script errors while loading draw.io (see above)"
+            exit 1
+          fi
+          echo "draw.io Desktop started and loaded the web app without script errors"
+
       - name: Collect standalone app.asar and plugin bundle (Linux)
         if: matrix.platform == 'linux'
         run: |
@@ -265,9 +331,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.check-version.outputs.drawio_tag }}
           VERSION: ${{ needs.check-version.outputs.drawio_version }}
+          DESKTOP_TAG: ${{ needs.check-version.outputs.desktop_tag }}
         working-directory: release-assets
         run: |
           NOTES="Automated build of **draw.io Desktop ${TAG}** with the restored and fixed Microsoft Visio (\`.vsdx\`) exporter from \`draw2visio\` pre-installed.
+
+          Built from the [jgraph/drawio ${TAG}](https://github.com/jgraph/drawio/releases/tag/${TAG}) web app in the [jgraph/drawio-desktop ${DESKTOP_TAG}](https://github.com/jgraph/drawio-desktop/releases/tag/${DESKTOP_TAG}) shell (Electron and packaging).
 
           ### Included Assets
           - **Linux**: \`.deb\`, \`.rpm\`, \`.AppImage\` (x64 & arm64)
