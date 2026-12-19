@@ -1134,7 +1134,18 @@ mxVsdxCanvas2D.prototype.text = function(x, y, w, h, str, align, valign, wrap, f
 				lastH = Math.max(lastH, strRect.height);
 				calcH = Math.max(calcH, lastH);
 			}
-			
+
+			var content = txt + (styleMap['blockElem']? "\n" : "");
+
+			// A run without text writes no cp marker and no Character row: an
+			// empty cp at the end of the text and the row it named were two
+			// warnings of Visio per text on open (hediet/vscode-drawio#575).
+			// The run still counts in the size of the text above, as before.
+			if (content.length == 0)
+			{
+				return;
+			}
+
 			var charRow = that.createElt("Row");
 			charRow.setAttribute('IX', rowIndex);
 			
@@ -1174,9 +1185,7 @@ mxVsdxCanvas2D.prototype.text = function(x, y, w, h, str, align, valign, wrap, f
 			cp.setAttribute('IX', rowIndex++);
 			textEl.appendChild(cp);
 
-			var content = txt + (styleMap['blockElem']? "\n" : "");
-
-			if (paraStart && content.length > 0)
+			if (paraStart)
 			{
 				var pRow = that.createElt("Row");
 				pRow.setAttribute('IX', pIndex);
@@ -1217,11 +1226,8 @@ mxVsdxCanvas2D.prototype.text = function(x, y, w, h, str, align, valign, wrap, f
 				paraStart = false;
 			}
 
-			if (content.length > 0)
-			{
-				textEl.appendChild(that.xmlDoc.createTextNode(content));
-				paraStart = content.charAt(content.length - 1) == "\n";
-			}
+			textEl.appendChild(that.xmlDoc.createTextNode(content));
+			paraStart = content.charAt(content.length - 1) == "\n";
 		};
 
 		var processNodeChildren = function(ch, pStyle) 
@@ -1392,6 +1398,44 @@ mxVsdxCanvas2D.prototype.text = function(x, y, w, h, str, align, valign, wrap, f
 				}
 			}
 			else if (node.nodeName == 'pp')
+			{
+				break;
+			}
+		}
+
+		// The runs that are left without text by this (a block at the end of
+		// the label) write no cp or pp marker and no row either, as runs
+		// without text in createTextRow: an empty run at the end of the text
+		// was a warning of Visio on open (hediet/vscode-drawio#575). The first
+		// run stays, so that a text without characters keeps its rows
+		var removeRow = function(sect, ix)
+		{
+			for (var row = sect.lastChild; row != null; row = row.previousSibling)
+			{
+				if (row.getAttribute('IX') == ix)
+				{
+					sect.removeChild(row);
+
+					break;
+				}
+			}
+		};
+
+		while (text.lastChild != null)
+		{
+			var last = text.lastChild;
+
+			if (last.nodeType == 3 && last.nodeValue.length == 0)
+			{
+				text.removeChild(last);
+			}
+			else if ((last.nodeName == 'cp' || last.nodeName == 'pp') &&
+				last.getAttribute('IX') != '0')
+			{
+				removeRow((last.nodeName == 'cp') ? charSect : pSect, last.getAttribute('IX'));
+				text.removeChild(last);
+			}
+			else
 			{
 				break;
 			}

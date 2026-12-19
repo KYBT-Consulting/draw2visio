@@ -195,6 +195,78 @@ test('VSDX export in draw.io', async (t) =>
 		assert(connects.every((c) => c.getAttribute('ToCell').startsWith('Connections.')));
 	});
 
+	await t.test('connectors glued to groups and to shapes in groups follow them in Visio', () =>
+	{
+		// Visio moves a glued end only with a shape it counts as placeable
+		// (ObjType 1); groups above glued shapes or connectors are 8, 9 for a
+		// glued group that is also one of those (vscode-drawio #575)
+		const objType = (shape) => (getCells(shape).ObjType || {}).V;
+		const group = byFill('#f5f5f5').parent;
+		const inner = findChildren(findChild(group, 'Shapes'), 'Shape');
+		const innerEdge = inner.find((s) => getCells(s).BeginX != null);
+		const members = connectsFrom(innerEdge).map((c) =>
+			inner.find((s) => s.getAttribute('ID') == c.getAttribute('ToSheet')));
+		assert.strictEqual(members.filter(Boolean).length, 2, 'The inner connector is glued to two members of the group');
+
+		for (const member of members)
+		{
+			assert.strictEqual(objType(member), '1', `Glued member ${member.getAttribute('ID')} is placeable`);
+		}
+
+		assert.strictEqual(objType(group), '9', 'The glued group above glued members is placeable (1) and has placeable shapes (8)');
+		assert.strictEqual(objType(innerEdge), undefined, 'The connector in the group keeps ObjType 2 of its master');
+		assert.strictEqual(objType(byText('Edge Label')), undefined, 'A connector on the page keeps ObjType 2 of its master');
+		assert.strictEqual(objType(byText('Rotated Dir')), undefined, 'A glued shape at the top of the page keeps ObjType 0');
+
+		for (const shape of [group, ...members])
+		{
+			const kids = shape.children;
+			const firstOther = kids.findIndex((c) => c.nodeName != 'Cell');
+			assert(firstOther < 0 || kids.slice(firstOther).every((c) => c.nodeName != 'Cell'),
+				`The cells of shape ${shape.getAttribute('ID')} come before its sections, text and members`);
+		}
+	});
+
+	await t.test('texts end without an empty run', () =>
+	{
+		// An empty run (a cp marker and a Character row without text) was a
+		// warning of Visio on open (vscode-drawio #575)
+		byText('Trailing block\n');
+		const sectionRows = (shape, name) =>
+		{
+			const sect = shape.children.find((c) => c.nodeName == 'Section' && c.getAttribute('N') == name);
+			return sect ? findChildren(sect, 'Row').map((r) => r.getAttribute('IX')) : [];
+		};
+
+		for (const { shape } of shapes)
+		{
+			const text = findChild(shape, 'Text');
+
+			if (text == null)
+			{
+				continue;
+			}
+
+			const id = shape.getAttribute('ID');
+			const nodes = text.childNodes.filter((n) => n.nodeType != 3 || n.nodeValue.length > 0);
+			assert(nodes.length > 0 && nodes[nodes.length - 1].nodeType == 3, `The text of shape ${id} ends with characters`);
+			nodes.forEach((n, i) =>
+			{
+				if (n.nodeName == 'cp')
+				{
+					const next = nodes.slice(i + 1).find((m) => m.nodeName != 'pp');
+					assert(next && next.nodeType == 3, `Run ${n.getAttribute('IX')} of shape ${id} has text`);
+				}
+			});
+
+			for (const [marker, section] of [['cp', 'Character'], ['pp', 'Paragraph']])
+			{
+				assert.deepStrictEqual(findChildren(text, marker).map((m) => m.getAttribute('IX')), sectionRows(shape, section),
+					`Every ${section} row of shape ${id} has its <${marker}/> and no more`);
+			}
+		}
+	});
+
 	await t.test('curved connectors with bends end at their target', () =>
 	{
 		const a = byText('A');
