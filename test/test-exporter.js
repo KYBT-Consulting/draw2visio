@@ -267,6 +267,25 @@ test('VSDX export in draw.io', async (t) =>
 		}
 	});
 
+	await t.test('table rows and cells have the colors they inherit', () =>
+	{
+		// The rows and cells of draw.io tables have strokeColor=inherit, some
+		// also fillColor=inherit, which were exported as black
+		const table = byFill('#e1d5e7').parent;
+		const members = new Set([table]);
+		const parts = shapes.filter((s) => members.has(s.parent) && members.add(s.shape)).
+			map((s) => s.shape).filter((s) => s.getAttribute('Type') != 'Group');
+		assert.strictEqual(parts.length, 7, 'The table, 2 rows and 4 cells');
+
+		for (const part of parts)
+		{
+			assert.strictEqual(getCells(part).LineColor.V, '#9673a6', `Shape ${part.getAttribute('ID')} has the line color of the table`);
+		}
+
+		const filled = byText('Filled cell');
+		assert.strictEqual(getCells(filled).FillForegnd.V, '#fff2cc', 'fillColor=inherit is the fill of the row');
+	});
+
 	await t.test('curved connectors with bends end at their target', () =>
 	{
 		const a = byText('A');
