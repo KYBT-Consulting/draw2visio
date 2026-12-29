@@ -76,9 +76,28 @@ These are the bugs of draw.io's original `(beta)` exporter that draw2visio fixed
 
 ---
 
-## Installing in draw.io Desktop (`v32.x+`)
+## Download draw.io Desktop with the Exporter
 
-Recent versions of draw.io Desktop removed external plugin loading (`--enable-plugins` is ignored and `isPluginsEnabled` is hardcoded to `false` in `electron.js`). Use [`scripts/patch-desktop-asar.js`](./scripts/patch-desktop-asar.js) to inject the fixed exporter directly into draw.io Desktop's `app.asar` (`PostConfig.js` and `plugins/vsdx.js`):
+The easiest way to install is a ready-made build from the [Releases](https://github.com/KYBT-Consulting/draw2visio/releases) page: draw.io Desktop with the fixed exporter already installed, so **File → Export as → VSDX...** works with nothing to patch.
+
+| Platform | Assets |
+| :--- | :--- |
+| Linux | `.deb`, `.rpm` and `.AppImage` (x64 and arm64) |
+| Windows | `windows-installer.exe`, `.msi`, portable `windows-no-installer.exe` and `windows.zip` (x64) |
+| macOS | `.dmg` (x64, arm64 and universal) and `.zip` (x64) |
+| Any | `app.asar` to drop into an existing installation, `visio-export-plugin.js`, and `SHA256SUMS.txt` |
+
+The [release workflow](./.github/workflows/release-desktop.yml) builds them from draw.io's own source:
+
+- **New draw.io versions, without waiting for draw.io Desktop.** Every day it checks for a new [jgraph/drawio](https://github.com/jgraph/drawio) tag and builds it as soon as it appears. draw.io Desktop releases come later than draw.io and skip some versions, so the workflow does not wait for one: it builds the new draw.io web app in the newest [jgraph/drawio-desktop](https://github.com/jgraph/drawio-desktop) release that is not newer than it (the Electron shell and packaging). The release notes name both. The Linux build is started once to check that it loads the web app without script errors.
+- **Exporter changes.** Every change to the exporter on `master` rebuilds the current release.
+- **Tested.** The test suite runs against the draw.io version that is built, before anything is packaged.
+
+The builds are not signed: Windows SmartScreen and macOS Gatekeeper warn when they are first opened. Auto-update is turned off, so the app does not replace itself with an official draw.io release without the exporter; install a newer release from this repository instead.
+
+## Patching an Existing draw.io Desktop (`v32.x+`)
+
+Recent versions of draw.io Desktop removed external plugin loading (`--enable-plugins` is ignored and `isPluginsEnabled` is hardcoded to `false` in `electron.js`). To add the exporter to a draw.io Desktop that is already installed, use [`scripts/patch-desktop-asar.js`](./scripts/patch-desktop-asar.js) to inject the fixed exporter directly into draw.io Desktop's `app.asar` (`PostConfig.js` and `plugins/vsdx.js`):
 
 ```bash
 # Option A: Build patched app.asar as your regular user, then copy with sudo (recommended if using nvm)
