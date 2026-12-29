@@ -337,7 +337,14 @@ function VsdxExport(editorUi)
 		// paints them with, where inherit is resolved, in collapsedTableStyle
 		// (see postConfigureShape in Graph.js), and paint no shadow
 		var saved = (state.shape != null) ? state.shape.collapsedTableStyle : null;
-		var fillClr = getStyleColor((saved != null) ? saved.fill :
+
+		// Colors that refer to another cell or color (such as strokeColor=inherit
+		// of table rows and cells) are resolved in the shape, not in the style
+		// (see mxCellRenderer.resolveColor). Image shapes have no fill and stroke
+		// (see mxImageShape.apply) and take those of the style.
+		var colors = (saved == null && state.shape != null &&
+			!(state.shape instanceof mxImageShape)) ? state.shape : saved;
+		var fillClr = getStyleColor((colors != null) ? colors.fill :
 			state.style[mxConstants.STYLE_FILLCOLOR]);
 		var filled = false, gradient = false;
 		
@@ -349,7 +356,7 @@ function VsdxExport(editorUi)
 		{
 			filled = true;
 			shape.appendChild(createCellElem("FillForegnd", fillClr, xmlDoc));
-			var gradClr = getStyleColor((saved != null) ? saved.gradient :
+			var gradClr = getStyleColor((colors != null) ? colors.gradient :
 				state.style[mxConstants.STYLE_GRADIENTCOLOR]);
 
 			if (gradClr && gradClr != "none")
@@ -379,7 +386,7 @@ function VsdxExport(editorUi)
 			}
 		}
 
-		var strokeClr = getStyleColor((saved != null) ? saved.stroke :
+		var strokeClr = getStyleColor((colors != null) ? colors.stroke :
 			state.style[mxConstants.STYLE_STROKECOLOR]);
 		
 		if (!strokeClr || strokeClr == "none")
