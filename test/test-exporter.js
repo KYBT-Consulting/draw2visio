@@ -380,6 +380,7 @@ test('plugin bundle for draw.io Desktop and Web', () =>
 
 	mockUi.menus.get('exportAs').funct({}, null);
 	assert.strictEqual(addedMenuItems.filter((i) => i === 'exportVsdx').length, 1, 'exportVsdx must appear once in Export as');
+	assert.strictEqual(mockUi.actions.get('exportVsdx').getTitle(), 'VSDX...', 'The menu item has no (beta)');
 
 	// Lazy JSZip loading in draw.io Web, where JSZip may not be loaded yet
 	delete pluginSandbox.JSZip;
@@ -396,4 +397,46 @@ test('plugin bundle for draw.io Desktop and Web', () =>
 	mockUi.exportVisio(true);
 	assert.strictEqual(loadedScripts[0], 'js/jszip/jszip.min.js', 'Plugin must lazy-load js/jszip/jszip.min.js');
 	assert.strictEqual(exportCalled, true, 'exportCurrentDiagrams must be called after JSZip loads');
+});
+
+test('plugin bundle loaded via PostConfig.js retitles the VSDX menu item', () =>
+{
+	// In draw.io Desktop (patch-desktop-asar.js) the plugin runs from
+	// PostConfig.js, without Draw.loadPlugin and before the editor exists, and
+	// draw.io's own Menus.prototype.init titles the action "VSDX (beta)..."
+	const pluginCode = fs.readFileSync(path.join(__dirname, '..', 'dist', 'visio-export-plugin.js'), 'utf8');
+
+	function MockEditorUi() {}
+	function mxAbstractCanvas2D() {}
+	function Menus(editorUi)
+	{
+		this.editorUi = editorUi;
+		this.init();
+	}
+	Menus.prototype.init = function()
+	{
+		const action = this.editorUi.actions.put('exportVsdx', {});
+		action.getTitle = () => 'VSDX (beta)...';
+	};
+
+	const sandbox = {
+		EditorUi: MockEditorUi,
+		Menus,
+		mxAbstractCanvas2D,
+		mxUtils: { extend(ctor, superCtor) { ctor.prototype = Object.create(superCtor.prototype); } },
+		mxResources: { get: (key, params, def) => def || key }
+	};
+	sandbox.window = sandbox;
+	vm.createContext(sandbox);
+	vm.runInContext(pluginCode, sandbox);
+
+	const ui = new MockEditorUi();
+	ui.actions = {
+		actions: {},
+		put(name, action) { this.actions[name] = action; return action; },
+		get(name) { return this.actions[name] || null; }
+	};
+	new sandbox.Menus(ui);
+
+	assert.strictEqual(ui.actions.get('exportVsdx').getTitle(), 'VSDX...', 'The menu item has no (beta)');
 });

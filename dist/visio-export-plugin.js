@@ -4146,6 +4146,33 @@ mxVsdxCanvas2D.prototype.applyGeoSecPaints = function(force)
 		EditorUi.prototype.exportVisio = runExportVisio;
 	}
 
+	// The exporter is no longer a beta: draw.io titles the action
+	// "VSDX (beta)..." in Menus.prototype.init
+	var getExportVsdxTitle = function()
+	{
+		return mxResources.get('formatVsdx', null, 'VSDX') + '...';
+	};
+
+	// Loaded via PostConfig.js (draw.io Desktop, see patch-desktop-asar.js),
+	// where Draw.loadPlugin below does not exist, the plugin runs before the
+	// editor is created: retitle draw.io's own action once its menus are set up
+	if (typeof Menus !== 'undefined' && Menus.prototype.init != null)
+	{
+		var menusInit = Menus.prototype.init;
+
+		Menus.prototype.init = function()
+		{
+			menusInit.apply(this, arguments);
+			var action = (this.editorUi != null && this.editorUi.actions != null) ?
+				this.editorUi.actions.get('exportVsdx') : null;
+
+			if (action != null)
+			{
+				action.getTitle = getExportVsdxTitle;
+			}
+		};
+	}
+
 	// Register in built-in plugin registry if App is present
 	if (typeof App !== 'undefined')
 	{
@@ -4207,10 +4234,7 @@ mxVsdxCanvas2D.prototype.applyGeoSecPaints = function(force)
 
 			if (exportVsdxAction != null)
 			{
-				exportVsdxAction.getTitle = function()
-				{
-					return mxResources.get('formatVsdx', null, 'VSDX') + '...';
-				};
+				exportVsdxAction.getTitle = getExportVsdxTitle;
 			}
 
 			// In latest draw.io (v32.x), Menus.js still adds 'exportVsdx' inside 'exportAs'
