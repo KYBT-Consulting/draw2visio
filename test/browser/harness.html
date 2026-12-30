@@ -154,6 +154,18 @@
 			},
 
 			/**
+			 * Restricts the page like draw.io Desktop does (ElectronApp.js), until
+			 * it is closed.
+			 */
+			applyDesktopPolicy: function()
+			{
+				var meta = document.createElement('meta');
+				meta.setAttribute('http-equiv', 'Content-Security-Policy');
+				meta.setAttribute('content', "connect-src 'self'; img-src * data:");
+				document.head.appendChild(meta);
+			},
+
+			/**
 			 * Loads the diagram XML and selects the page with the given index.
 			 */
 			load: function(xml, pageIndex)
@@ -174,7 +186,7 @@
 
 			/**
 			 * Exports to VSDX and resolves to the file names and the text of its
-			 * XML parts (binary parts are listed with null).
+			 * XML parts (binary parts are in base64).
 			 */
 			exportVsdx: function(currentPageOnly)
 			{
@@ -209,7 +221,7 @@
 
 						return Promise.all(names.map(function(n)
 						{
-							return /\.(xml|rels)$/.test(n) ? zip.file(n).async('string') : null;
+							return zip.file(n).async(/\.(xml|rels)$/.test(n) ? 'string' : 'base64');
 						})).then(function(texts)
 						{
 							var files = {};
