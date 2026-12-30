@@ -209,6 +209,12 @@ mxVsdxCanvas2D.prototype.endShape = function ()
 		// Keeps the elements for images whose type is known after loading
 		// (shapes with the same image share shapeImg, see image)
 		this.shapeImg.nodes.push(this.addForeignData(this.shapeImg.type, this.shapeImg.id));
+
+		if (this.shapeImg.failed)
+		{
+			this.shapeType = "Shape";
+			this.dropImage(this.shapeImg);
+		}
 	}
 };
 
@@ -693,19 +699,144 @@ mxVsdxCanvas2D.prototype.getImageType = function(data, contentType)
 	return null;
 };
 
+/**
+ * Function: dropImage
+ *
+ * Takes an image that could not be loaded or converted out of the shapes that
+ * use it, as a reference to a missing file can keep Visio from opening the
+ * file. The shapes are kept, with their text.
+ */
+mxVsdxCanvas2D.prototype.dropImage = function(shapeImg)
+{
+	shapeImg.failed = true;
 
+	for (var i = 0; i < shapeImg.nodes.length; i++)
+	{
+		var shape = shapeImg.nodes[i].parentNode;
+
+		if (shape != null)
+		{
+			shape.removeChild(shapeImg.nodes[i]);
+
+			for (var node = shape.firstChild; node != null;)
+			{
+				var next = node.nextSibling;
+
+				if (node.nodeName == "Cell" && /^Img(OffsetX|OffsetY|Width|Height)$/.test(node.getAttribute("N")))
+				{
+					shape.removeChild(node);
+				}
+
+				node = next;
+			}
+
+			if (shape.getAttribute("Type") == "Foreign")
+			{
+				shape.setAttribute("Type", "Shape");
+			}
+		}
+	}
+
+	shapeImg.nodes = [];
+};
+
+/**
+ * Function: image2Png
+ *
+ * Returns a PNG data URI of the given image element, which is painted with the
+ * size w x h. It has the size of the image, but not less than it is painted
+ * with and at most 2048 pixels or 4 times that, as some images are larger than
+ * a canvas can be (eg. SVG images of 19 inch racks from Visio).
+ */
+mxVsdxCanvas2D.prototype.image2Png = function(img, w, h)
+{
+	var width = Math.max(img.width, w);
+	var height = Math.max(img.height, h);
+	var limit = Math.min(8192, Math.max(2048, 4 * Math.max(w, h)));
+	var scale = Math.min(1, limit / Math.max(width, height));
+
+	var canvas = document.createElement("canvas");
+	canvas.width = Math.max(1, width * scale);
+	canvas.height = Math.max(1, height * scale);
+	canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+
+	return canvas.toDataURL("image/png");
+};
+
+/**
+ * Function: loadImage2Png
+ *
+ * Loads the image with the given URL in an image element and calls back with a
+ * PNG data URI of it, or null if that fails. The content security policy of
+ * draw.io Desktop blocks requests for images but not image elements, and their
+ * pixels can be read if the server allows it (CORS).
+ */
+mxVsdxCanvas2D.prototype.loadImage2Png = function(src, w, h, callback)
+{
+	var that = this;
+	this.filesLoading++;
+
+	var done = function(pngData)
+	{
+		callback(pngData);
+		that.filesLoading--;
+
+		if (that.filesLoading == 0)
+		{
+			that.onFilesLoaded();
+		}
+	};
+
+	var img = new Image();
+	img.crossOrigin = "anonymous";
+
+	img.onload = function()
+	{
+		var pngData = null;
+
+		try
+		{
+			pngData = that.image2Png(this, w, h);
+		}
+		catch (e)
+		{
+			console.log("Image conversion failed: " + e.message);
+		}
+
+		done(pngData);
+	};
+
+	img.onerror = function()
+	{
+		console.log("Image could not be loaded: " + src);
+		done(null);
+	};
+
+	img.src = src;
+};
+
+/**
+ * Function: convertSvg2Png
+ *
+ * Calls back with a PNG data URI of the given SVG image, or null if the
+ * conversion fails.
+ */
 mxVsdxCanvas2D.prototype.convertSvg2Png = function(svgData, w, h, isBase64, callback)
 {
 	var that = this;
 	this.filesLoading++;
 	try
 	{
-		var canvas = document.createElement("canvas");
-		var ctx = canvas.getContext("2d");
-		
 		if (!isBase64)
 		{
-			svgData = String.fromCharCode.apply(null, new Uint8Array(svgData));
+			// In parts, as large images have too many bytes for the arguments of a call
+			var bytes = new Uint8Array(svgData);
+			svgData = "";
+
+			for (var i = 0; i < bytes.length; i += 8192)
+			{
+				svgData += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+			}
 			
 			svgData =  ((window.btoa)? btoa(svgData) : Base64.encode(svgData, true));
 		}
@@ -715,14 +846,9 @@ mxVsdxCanvas2D.prototype.convertSvg2Png = function(svgData, w, h, isBase64, call
 	    var img = new Image;
 	
 		img.onload = function () {
-			canvas.width = Math.max(this.width ,w);
-			canvas.height = Math.max(this.height, h);
-			
-		    ctx.drawImage(this, 0, 0, canvas.width, canvas.height);     
-		    
 		    try
 		    {
-		    	callback(canvas.toDataURL("image/png"));
+		    	callback(that.image2Png(this, w, h));
 		    }
 		    catch(e){}//ignore
 
@@ -739,7 +865,7 @@ mxVsdxCanvas2D.prototype.convertSvg2Png = function(svgData, w, h, isBase64, call
 
 			try
 		    {
-		    	callback(svgData); //Error, just return the original data!
+		    	callback(null);
 		    }
 		    catch(e){}//ignore
 
@@ -759,7 +885,7 @@ mxVsdxCanvas2D.prototype.convertSvg2Png = function(svgData, w, h, isBase64, call
 		
 		try
 		{
-			callback(svgData); //just to keep going!
+			callback(null);
 	    }
 	    catch(e){}//ignore
 
@@ -804,6 +930,20 @@ mxVsdxCanvas2D.prototype.image = function(x, y, w, h, src, aspect, flipH, flipV)
 	var imgName = this.pageIndex + "_image" + (this.images.length + 1) + "."; 
 	shapeImg = {nodes: []};
 	var type;
+
+	// Writes a converted image, or leaves it out if the conversion failed
+	var addPng = function(name, pngData)
+	{
+		if (pngData != null && pngData.substring(0, 22) == "data:image/png;base64,")
+		{
+			that.zip.file("visio/media/" + name, pngData.substring(22), {base64: true});
+		}
+		else
+		{
+			that.dropImage(shapeImg);
+		}
+	};
+
 	if (isData)
 	{
 		var comma = src.indexOf(",");
@@ -833,7 +973,7 @@ mxVsdxCanvas2D.prototype.image = function(x, y, w, h, src, aspect, flipH, flipV)
 			type = 'png';
 			imgName += type;
 			this.convertSvg2Png(base64, w, h, true, function(pngData){
-				that.zip.file("visio/media/" + imgName, pngData.substring(22), {base64: true}); //22 is the length of "data:image/png;base64,"
+				addPng(imgName, pngData);
 			});
 		}
 		else
@@ -850,8 +990,16 @@ mxVsdxCanvas2D.prototype.image = function(x, y, w, h, src, aspect, flipH, flipV)
 		// The type of the URL is only used if the response has an unknown type
 		var path = src.split(/[?#]/)[0];
 		var urlType = path.substring(path.lastIndexOf(".") + 1).replace(/[^\w+.-]/g, "");
-		var images = this.images;
-		var index = images.length;
+		var setType = function(newType)
+		{
+			shapeImg.type = newType;
+			shapeImg.name = baseName + newType;
+
+			for (var i = 0; i < shapeImg.nodes.length; i++)
+			{
+				that.setCompressionType(shapeImg.nodes[i], newType);
+			}
+		};
 		var baseName = imgName;
 		type = (urlType.indexOf('svg') == 0) ? 'png' : urlType;
 		imgName += type;
@@ -878,20 +1026,14 @@ mxVsdxCanvas2D.prototype.image = function(x, y, w, h, src, aspect, flipH, flipV)
 		    		}
 		    		
 		    		var convertSvg = mediaType.indexOf('svg') == 0;
-		    		shapeImg.type = (convertSvg) ? 'png' : mediaType;
-		    		var name = baseName + shapeImg.type;
-		    		images[index] = name;
-		    		
-		    		for (var i = 0; i < shapeImg.nodes.length; i++)
-		    		{
-		    			that.setCompressionType(shapeImg.nodes[i], shapeImg.type);
-		    		}
+		    		setType((convertSvg) ? 'png' : mediaType);
+		    		var name = shapeImg.name;
 		    		
 		    		//SVG files cannot be embedded in vsdx files, TODO convert them to a visio shape
 		    		if (convertSvg)
 	    			{
 		    			that.convertSvg2Png(this.response, w, h, false, function(pngData){
-		    				that.zip.file("visio/media/" + name, pngData.substring(22), {base64: true}); //22 is the length of "data:image/png;base64,"
+		    				addPng(name, pngData);
 		    			});
 		    		}
 		    		else
@@ -899,6 +1041,19 @@ mxVsdxCanvas2D.prototype.image = function(x, y, w, h, src, aspect, flipH, flipV)
 		    			that.zip.file("visio/media/" + name, this.response);
 		    		}
 	    		}
+		    	else if (this.status == 0)
+		    	{
+		    		// Blocked by a content security policy, or no connection
+		    		that.loadImage2Png(src, w, h, function(pngData)
+		    		{
+		    			setType('png');
+		    			addPng(shapeImg.name, pngData);
+		    		});
+		    	}
+		    	else
+		    	{
+		    		that.dropImage(shapeImg);
+		    	}
 		    	
 		    	that.filesLoading--;
 		    	
@@ -911,7 +1066,9 @@ mxVsdxCanvas2D.prototype.image = function(x, y, w, h, src, aspect, flipH, flipV)
 		xhr.send();
 	}
 
-	this.images.push(imgName);
+	// Its name is final and it is known if it failed once all files are loaded
+	shapeImg.name = imgName;
+	this.images.push(shapeImg);
 	
 	//TODO can a shape has more than one image?
 	//We add one to the id as rId1 is reserved for the edges master

@@ -188,7 +188,7 @@ class Cdp
 
 /**
  * Starts draw.io in headless Chrome. Resolves to { version, load(xml, page),
- * exportVsdx(currentPageOnly), logs, close() }.
+ * exportVsdx(currentPageOnly), applyDesktopPolicy(), logs, close() }.
  */
 async function launch()
 {
@@ -263,6 +263,7 @@ async function launch()
 			version,
 			logs: cdp.logs,
 			load: (xml, pageIndex) => cdp.call('load', xml, pageIndex),
+			applyDesktopPolicy: () => cdp.call('applyDesktopPolicy'),
 			exportVsdx: (currentPageOnly) => cdp.call('exportVsdx', !!currentPageOnly),
 			close
 		};

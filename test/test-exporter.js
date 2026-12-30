@@ -12,6 +12,7 @@
 const test = require('node:test');
 const assert = require('assert');
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const vm = require('vm');
 const { parseXml, findChildren, findChild, getCells, textOf, allShapes } = require('./xml');
@@ -300,6 +301,84 @@ test('VSDX export in draw.io', async (t) =>
 		const last = getCells(rows[rows.length - 1]);
 		near(last.X.V, 1, 'The path ends at the end point (X)');
 		near(last.Y.V, 1, 'The path ends at the end point (Y)');
+	});
+
+	await t.test('large SVG images from URLs are converted', async () =>
+	{
+		// More bytes than a function call can have arguments, and larger than a canvas can be
+		const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="60000" height="30000"><!--' + 'x'.repeat(1000000) + '--><rect width="20" height="20"/></svg>';
+		const server = http.createServer((req, res) => res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Access-Control-Allow-Origin': '*' }).end(svg));
+		await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+		try
+		{
+			await drawio.load('<mxfile><diagram name="Large"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="2" vertex="1" parent="1" ' +
+				`style="shape=image;image=http://127.0.0.1:${server.address().port}/large.svg;"><mxGeometry width="40" height="40" as="geometry"/></mxCell></root></mxGraphModel></diagram></mxfile>`, 0);
+			const { files } = await drawio.exportVsdx(false);
+			assert((files['visio/media/1_image1.png'] || '').startsWith('iVBORw0KGgo'), 'The image is in the file');
+			const png = Buffer.from(files['visio/media/1_image1.png'], 'base64');
+			assert.deepStrictEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [2048, 1024], 'Its size is limited');
+		}
+		finally
+		{
+			server.closeAllConnections();
+			server.close();
+		}
+	});
+
+	await t.test('web images under the policy of draw.io Desktop, which blocks requests for them', async () =>
+	{
+		const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="red"/></svg>';
+		const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+		const server = http.createServer((req, res) =>
+		{
+			const found = req.url != '/missing.png';
+			res.writeHead(found ? 200 : 404, Object.assign({ 'Content-Type': req.url == '/icon.svg' ? 'image/svg+xml' : 'image/png' },
+				req.url == '/private.png' ? {} : { 'Access-Control-Allow-Origin': '*' }));
+			res.end(!found ? '' : req.url == '/icon.svg' ? svg : png);
+		});
+		await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+		try
+		{
+			const names = ['icon.svg', 'photo.png', 'private.png', 'missing.png'];
+			const cells = names.map((name, i) => `<mxCell id="i${i}" value="${name}" vertex="1" parent="1" ` +
+				`style="shape=image;image=http://127.0.0.1:${server.address().port}/${name};"><mxGeometry x="${i * 100}" width="40" height="40" as="geometry"/></mxCell>`);
+			await drawio.applyDesktopPolicy();
+			await drawio.load('<mxfile><diagram name="Images"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>' +
+				cells.join('') + '</root></mxGraphModel></diagram></mxfile>', 0);
+			const { files } = await drawio.exportVsdx(false);
+			const media = Object.keys(files).filter((n) => n.startsWith('visio/media/'));
+			assert.strictEqual(media.length, 2, 'The images that can be read are in the file');
+			assert(media.every((n) => n.endsWith('.png') && files[n].startsWith('iVBORw0KGgo')), 'They are PNG images');
+
+			const rels = findChildren(parseXml(files['visio/pages/_rels/page1.xml.rels']).documentElement, 'Relationship').
+				filter((r) => r.getAttribute('Type').endsWith('/image'));
+			assert.deepStrictEqual(rels.map((r) => 'visio/' + r.getAttribute('Target').substring(3)).sort(), media.sort(),
+				'Every relationship has its file');
+
+			const exported = allShapes(parseXml(files['visio/pages/page1.xml']).documentElement).map((s) => s.shape);
+
+			for (const [i, name] of names.entries())
+			{
+				const shape = exported.find((s) => textOf(s) == name);
+				assert(shape, `The shape of ${name} is kept`);
+				const data = findChild(shape, 'ForeignData');
+				assert.strictEqual(shape.getAttribute('Type') == 'Foreign', i < 2, `Type of the shape of ${name}`);
+				assert.strictEqual(data != null, i < 2, `Image of the shape of ${name}`);
+				assert.strictEqual(getCells(shape).ImgWidth != null, i < 2, `Image cells of the shape of ${name}`);
+
+				if (data != null)
+				{
+					assert(rels.some((r) => r.getAttribute('Id') == findChild(data, 'Rel').getAttribute('r:id')), `Relationship of ${name}`);
+				}
+			}
+		}
+		finally
+		{
+			server.closeAllConnections();
+			server.close();
+		}
 	});
 });
 

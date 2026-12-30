@@ -73,6 +73,7 @@ These are the bugs of draw.io's original `(beta)` exporter that draw2visio fixed
    - Added support for `fillColor=default`, `strokeColor=default`, `fontColor=default`, `light-dark(...)`, and 3-digit `#rgb` hex colors.
    - Added missing arrow types (`diamondThin`, `classicThin`, `openThin`, `async`, `circle`, `box`, `cross`, `circlePlus`, `halfCircle`, `doubleBlock`).
    - Added per-page image deduplication (`this.imageMap`) and support for non-base64 SVG data URIs.
+   - Images linked from the web are exported in draw.io Desktop too, whose content security policy blocks requests for them, if their server allows other sites to read them (CORS). Large SVG images are converted as well, and images that cannot be loaded are left out instead of leaving a reference to a missing file.
 
 ---
 

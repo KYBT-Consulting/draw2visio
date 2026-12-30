@@ -1457,10 +1457,16 @@ function VsdxExport(editorUi)
 		{
     		for (var i = 0; i < imgs.length; i++)
 			{
+    			// Images that could not be loaded are not in the file
+    			if (imgs[i].failed)
+    			{
+    				continue;
+    			}
+
     			var relationship = createElt(pageRelDoc, that.RELS_XMLNS, "Relationship");
     	        relationship.setAttribute("Type", that.XMLNS_R + "/image");
     	        relationship.setAttribute("Id", "rId" + (i+2));
-    	        relationship.setAttribute("Target", "../media/" + imgs[i]);
+    	        relationship.setAttribute("Target", "../media/" + imgs[i].name);
     	        
     	        relationships.appendChild(relationship);
 			}
